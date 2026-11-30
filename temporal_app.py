@@ -16,7 +16,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageTk
 
-from temporal import Stopped, _progress_line, clip_needs_chunks, filter_clip, load_frames, render_clip, write_video
+from temporal import SPECTRUM_FPS, Stopped, _progress_line, clip_needs_chunks, filter_clip, fit_size, load_frames, render_clip, write_video
 
 BG = "#10120f"
 RAISED = "#242824"
@@ -66,7 +66,7 @@ UI = {
         "high": "Горна",
         "gain": "Усилване",
         "width": "Ширина",
-        "length": "Дължина",
+        "length": "Време",
         "original_size": "оригинал",
         "whole_clip": "цял клип",
         "sec": "сек",
@@ -112,7 +112,7 @@ UI = {
         "high": "High",
         "gain": "Gain",
         "width": "Width",
-        "length": "Length",
+        "length": "Duration",
         "original_size": "original",
         "whole_clip": "whole clip",
         "sec": "sec",
@@ -661,14 +661,23 @@ class TemporalApp:
         self.low_value.configure(text=f"{low:.1f} Hz")
         self.high_value.configure(text=f"{high:.1f} Hz")
         self.gain_value.configure(text=f"{self.gain_var.get():.1f}×")
-        if self.full_size.get():
-            self.width_value.configure(text=self.t("original_size"))
-        else:
-            self.width_value.configure(text=f"{int(self.width_var.get())} px")
+        self.width_value.configure(text=self._size_text())
         if self.full_clip.get():
             self.seconds_value.configure(text=self.t("whole_clip"))
         else:
             self.seconds_value.configure(text=f"{int(self.seconds_var.get())} {self.t('sec')}")
+
+    def _size_text(self) -> str:
+        """Width and the height that follows from it. The height has no slider of its own."""
+        limit = None if self.full_size.get() else int(self.width_var.get())
+        info = self.clip_info
+        if info:
+            width, height = fit_size(info["width"], info["height"], limit)
+            text = f"{width} × {height} px"
+            return f"{self.t('original_size')} · {text}" if limit is None else text
+        if limit is None:
+            return self.t("original_size")
+        return f"{limit} px"
 
     def _on_open(self) -> None:
         if self.busy:
@@ -727,6 +736,7 @@ class TemporalApp:
             "seconds": seconds,
         }
         self._paint_info()
+        self._refresh_limits()
         self.message.configure(text="", fg=MUTED)
         self.run_btn.configure(state="normal")
 
@@ -940,9 +950,11 @@ class TemporalApp:
                 def writing(done: int, total_frames: int) -> None:
                     note(self.t("saving").format(done=done, total=total_frames))
 
+                if mode == "spectrum":
+                    clip_fps = SPECTRUM_FPS
                 write_video(dest, saved, clip_fps, writing, lambda: self.cancel_flag, self.lang)
                 self.frames = result
-                written = count
+                written = int(result.shape[0])
             self.view_path = dest
             self.source_count = written
             self.play_fps = float(clip_fps)
@@ -1032,6 +1044,20 @@ def main() -> None:
         assert app.mode_var.get() == "spectrum"
         assert app.width_row.grid_info() and app.seconds_row.grid_info()
         assert not app.low_row.grid_info()
+        assert app.seconds_caption.cget("text") == "Време"
+        assert app.width_value.cget("text") == "480 px"
+        app.clip_info = {"name": "test.mp4", "width": 1920, "height": 1080, "fps": 30.0, "seconds": 4.0}
+        app._refresh_limits()
+        assert app.width_value.cget("text") == "480 × 270 px"
+        app.width_var.set(960)
+        app._refresh_limits()
+        assert app.width_value.cget("text") == "960 × 540 px"
+        app._toggle_size()
+        assert app.width_value.cget("text") == "оригинал · 1920 × 1080 px"
+        app._toggle_size()
+        app.width_var.set(480)
+        app.clip_info = None
+        app._refresh_limits()
         assert _progress_line("compute", 10, 20, 3, 8, 10, "en") == "Computing 10/20, row 3/8 · up to 1.0 sec"
         app.root.destroy()
         print("temporal app: ok")

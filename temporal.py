@@ -158,16 +158,27 @@ def load_frames(path: str, max_width: int | None, max_seconds: float | None, pro
     return np.stack(frames).astype(np.float32), fps
 
 
+def _scaled_size(width: int, height: int, max_width: int | None) -> tuple[int, int]:
+    """Size before cropping to even numbers: shrunk to max_width, height kept in proportion."""
+    if max_width is not None and width > max_width:
+        new_h = max(2, int(round(height * max_width / width / 2) * 2))
+        return max_width - max_width % 2, new_h
+    return width, height
+
+
+def fit_size(width: int, height: int, max_width: int | None) -> tuple[int, int]:
+    """Width and height a frame gets from _fit_width."""
+    width, height = _scaled_size(width, height, max_width)
+    return width - width % 2, height - height % 2
+
+
 def _fit_width(frame: np.ndarray, max_width: int | None) -> np.ndarray:
     height, width = frame.shape[:2]
-    if max_width is not None and width > max_width:
-        new_h = int(round(height * max_width / width / 2) * 2)
-        new_h = max(2, new_h)
-        frame = cv2.resize(frame, (max_width - max_width % 2, new_h), interpolation=cv2.INTER_AREA)
-        height, width = frame.shape[:2]
-    even_h = height - height % 2
-    even_w = width - width % 2
-    if even_h != height or even_w != width:
+    new_w, new_h = _scaled_size(width, height, max_width)
+    if (new_w, new_h) != (width, height):
+        frame = cv2.resize(frame, (new_w, new_h), interpolation=cv2.INTER_AREA)
+    even_w, even_h = fit_size(width, height, max_width)
+    if even_h != new_h or even_w != new_w:
         frame = frame[:even_h, :even_w]
     return frame
 
@@ -201,8 +212,10 @@ def filter_clip(
         ref = np.percentile(sample, 99.5) if sample.size else 1.0
         if ref <= 1e-8:
             ref = 1.0
+        floor = float(np.percentile(sample, 50)) if sample.size else 0.0
+        floor, span = _spectrum_levels(floor, float(ref))
         scale = gain if gain > 0 else 1.0
-        return (np.clip(mag / ref * scale, 0, 1) * 255).astype(np.uint8)
+        return (np.clip((mag - floor) / span * scale, 0, 1) * 255).astype(np.uint8)
 
     if mode == "highpass":
         mask = freqs >= cutoff
@@ -266,22 +279,38 @@ def _freq_index(count: int, fps: float, low: float, high: float) -> np.ndarray:
     return np.arange(freqs.size, dtype=np.int64)
 
 
-def _histogram_ref(point: int, hist: np.ndarray, log_lo: float, log_hi: float, min_pos: float) -> float:
+# Frames played per second in a saved spectrum. Its frames are frequencies, not moments,
+# so the clip's own rate would make 25 frames of a 240 fps clip last a tenth of a second.
+SPECTRUM_FPS = 10.0
+
+
+def _spectrum_levels(floor: float, ref: float) -> tuple[float, float]:
+    """Black at the median magnitude, white at the 99.5th percentile.
+
+    Log magnitudes sit close together, so scaling from zero turned almost every pixel white.
+    """
+    span = ref - floor
+    if span <= 1e-8:
+        return 0.0, ref if ref > 1e-8 else 1.0
+    return floor, span
+
+
+def _histogram_quantile(point: int, hist: np.ndarray, log_lo: float, log_hi: float, min_pos: float, q: float) -> float:
+    """Quantile q of the magnitudes counted in hist; point counts the ones at zero."""
     positive = int(hist.sum())
     total = int(point) + positive
     if total <= 0 or positive <= 0:
-        return 1.0
+        return 0.0
     if total == 1:
-        return 1.0 if min_pos <= 1e-8 else float(min_pos)
-    target = 0.995 * (total - 1)
+        return float(min_pos)
+    target = q * (total - 1)
     lower = int(np.floor(target))
     upper = int(np.ceil(target))
     frac = target - lower
     if upper < point:
-        return 1.0
+        return 0.0
     if lower < point:
-        value = frac * float(min_pos)
-        return 1.0 if value <= 1e-8 else float(value)
+        return frac * float(min_pos)
     rank = target - point
     width = (log_hi - log_lo) / float(hist.size)
     running = 0.0
@@ -295,10 +324,12 @@ def _histogram_ref(point: int, hist: np.ndarray, log_lo: float, log_hi: float, m
             estimate = log_lo + (index + (rank - running) / count) * width
             break
         running = nxt
-    ref = float(np.exp(estimate))
-    if ref <= 1e-8:
-        return 1.0
-    return ref
+    return float(np.exp(estimate))
+
+
+def _histogram_ref(point: int, hist: np.ndarray, log_lo: float, log_hi: float, min_pos: float) -> float:
+    value = _histogram_quantile(point, hist, log_lo, log_hi, min_pos, 0.995)
+    return value if value > 1e-8 else 1.0
 
 
 def _spectrum_stored(src, dst, fps, low, high, gain, cancel, on_band, max_band) -> None:
@@ -348,13 +379,16 @@ def _spectrum_stored(src, dst, fps, low, high, gain, cancel, on_band, max_band) 
             del slab, spectrum, part, sample
             if on_band is not None:
                 on_band(bottom, height)
-        ref = _histogram_ref(point, hist, log_lo, log_hi, 0.0 if min_pos is None else min_pos)
+        smallest = 0.0 if min_pos is None else min_pos
+        ref = _histogram_ref(point, hist, log_lo, log_hi, smallest)
+        floor = _histogram_quantile(point, hist, log_lo, log_hi, smallest, 0.5)
+        floor, span = _spectrum_levels(floor, ref)
         scale = gain if gain > 0 else 1.0
         for top in range(0, height, band):
             _check_cancel(cancel)
             bottom = min(height, top + band)
             part = np.array(mag[:, top:bottom], dtype=np.float64, copy=True)
-            dst[:, top:bottom] = (np.clip(part / ref * scale, 0.0, 1.0) * 255.0).astype(np.uint8)
+            dst[:, top:bottom] = (np.clip((part - floor) / span * scale, 0.0, 1.0) * 255.0).astype(np.uint8)
             del part
             if on_band is not None:
                 on_band(bottom, height)
@@ -425,7 +459,8 @@ def render_clip(
     height, width = first.shape[:2]
     ext = os.path.splitext(dest)[1].lower()
     code = "XVID" if ext == ".avi" else "mp4v"
-    writer = cv2.VideoWriter(dest, cv2.VideoWriter_fourcc(*code), float(fps), (width, height))
+    out_fps = SPECTRUM_FPS if mode == "spectrum" else fps
+    writer = cv2.VideoWriter(dest, cv2.VideoWriter_fourcc(*code), float(out_fps), (width, height))
     if not writer.isOpened():
         capture.release()
         raise RuntimeError(say_error(lang, "no_writer"))
@@ -504,7 +539,7 @@ def render_clip(
             written += 1
         if written < 1:
             raise RuntimeError(say_error(lang, "too_few"))
-        return written, fps
+        return written, out_fps
     except Exception:
         writer.release()
         writer_open = False
@@ -544,6 +579,15 @@ def write_video(path: str, frames: np.ndarray, fps: float, progress=None, cancel
 
 
 def _self_test() -> None:
+    assert fit_size(1920, 1080, 480) == (480, 270)
+    assert fit_size(1080, 1920, 480) == (480, 854)
+    assert fit_size(641, 361, None) == (640, 360)
+    assert fit_size(320, 240, 480) == (320, 240)
+    for size, limit in (((1920, 1080), 480), ((1080, 1920), 481), ((641, 361), None), ((333, 201), 160)):
+        image = np.zeros((size[1], size[0], 3), np.uint8)
+        fitted = _fit_width(image, limit)
+        assert (fitted.shape[1], fitted.shape[0]) == fit_size(size[0], size[1], limit)
+
     count = 32
     fps = float(count)
     sine = 40 + 3 * np.sin(2 * np.pi * 2 * np.arange(count) / count)
@@ -712,6 +756,13 @@ def _self_test() -> None:
     ):
         same_as_ram(noise, 12.0, mode, cut, lo, hi, amp)
 
+    # Default gain 3 must leave a picture: black below the median, not a white screen.
+    lively = filter_clip(noise.astype(np.float32), 12.0, "spectrum", 0, 0.5, 5.0, 3)
+    assert float((lively >= 250).mean()) < 0.5
+    assert float((lively <= 5).mean()) > 0.3
+    assert _spectrum_levels(2.0, 2.0) == (0.0, 2.0)
+    assert _spectrum_levels(1.0, 3.0) == (1.0, 2.0)
+
     sooner, _ = chunk_plan(200, 270, 480, 3 * 1024**3)
     assert sooner is True
 
@@ -731,10 +782,14 @@ def _self_test() -> None:
         None,
         progress=notes.append,
     )
-    used = np.fft.rfftfreq(made.shape[0], d=1.0 / produced_fps)
+    used = np.fft.rfftfreq(made.shape[0], d=1.0 / fps)
     expect_n = int(np.count_nonzero((used >= 1.5) & (used <= 2.5)))
     assert 1 <= produced < made.shape[0] // 2 + 1
     assert produced == expect_n
+    assert produced_fps == SPECTRUM_FPS
+    reader = cv2.VideoCapture(spec_out)
+    assert abs(float(reader.get(cv2.CAP_PROP_FPS)) - SPECTRUM_FPS) < 0.2
+    reader.release()
     assert any(line.startswith("Чете ") for line in notes)
     assert sum(line.startswith("Смята ред ") for line in notes) >= 2
     reader = cv2.VideoCapture(spec_out)
