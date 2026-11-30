@@ -17,3 +17,6 @@ captures/
 *.jks
 *.keystore
 keystore.properties
+
+# Claude Code notes (local only)
+CLAUDE.md
