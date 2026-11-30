@@ -1,7 +1,9 @@
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -378,17 +380,15 @@ int temporal_self_test() {
     return check_highpass();
 }
 
-#ifndef FFT_STANDALONE
-
 namespace {
 
+using Progress = std::function<bool(int, int)>;
+
+// One band of rows: every frame of the clip, but only h rows of the picture.
 struct Clip {
     int w = 0;
     int h = 0;
-    int limit = 0;
-    int capacity = 0;
     int count = 0;
-    int out_frames = 0;
     uint8_t* samples = nullptr;
     uint32_t* out = nullptr;
     float* mags = nullptr;
@@ -398,54 +398,10 @@ size_t frame_bytes(const Clip& clip) {
     return (size_t)clip.w * (size_t)clip.h * 3u;
 }
 
-bool grow_frames(Clip& clip, int needed) {
-    if (needed <= clip.capacity) return true;
-    if (needed > clip.limit) return false;
-    int cap = clip.capacity > 0 ? clip.capacity : 16;
-    while (cap < needed) {
-        if (cap > clip.limit / 2) {
-            cap = clip.limit;
-            break;
-        }
-        cap *= 2;
-    }
-    if (cap < needed || cap > clip.limit) return false;
-    size_t bytes = (size_t)cap * frame_bytes(clip);
-    auto* next = (uint8_t*)std::realloc(clip.samples, bytes);
-    if (next == nullptr) return false;
-    clip.samples = next;
-    clip.capacity = cap;
-    return true;
-}
-
-bool push_frame(Clip& clip, const int32_t* pixels) {
-    if (clip.count >= clip.limit) return false;
-    if (!grow_frames(clip, clip.count + 1)) return false;
-    uint8_t* dest = clip.samples + (size_t)clip.count * frame_bytes(clip);
-    int pixels_n = clip.w * clip.h;
-    for (int i = 0; i < pixels_n; i++) {
-        int32_t p = pixels[i];
-        dest[i * 3] = (uint8_t)((p >> 16) & 255);
-        dest[i * 3 + 1] = (uint8_t)((p >> 8) & 255);
-        dest[i * 3 + 2] = (uint8_t)(p & 255);
-    }
-    clip.count++;
-    return true;
-}
-
 void load_series(const Clip& clip, int channel, int y, int x, int n, float* dest) {
     size_t stride = frame_bytes(clip);
     size_t pixel = ((size_t)y * (size_t)clip.w + (size_t)x) * 3u + (size_t)channel;
     for (int t = 0; t < n; t++) dest[t] = (float)clip.samples[(size_t)t * stride + pixel];
-}
-
-void shrink_samples(Clip& clip) {
-    if (clip.samples == nullptr || clip.capacity <= clip.count) return;
-    size_t bytes = (size_t)clip.count * frame_bytes(clip);
-    auto* next = (uint8_t*)std::realloc(clip.samples, bytes);
-    if (next == nullptr) return;
-    clip.samples = next;
-    clip.capacity = clip.count;
 }
 
 struct Job {
@@ -458,6 +414,7 @@ struct Job {
     double high = 3;
     double gain = 3;
     int look = 0;
+    float floor = 0;
     float ref = 1;
     std::vector<int> bins;
     std::atomic<int> next{0};
@@ -476,16 +433,6 @@ int worker_count(int height) {
     if (workers > 8) workers = 8;
     if (workers > height) workers = height;
     return workers;
-}
-
-bool call_progress(JNIEnv* env, jobject progress, jmethodID method, int done, int total) {
-    if (progress == nullptr || method == nullptr) return false;
-    jboolean stop = env->CallBooleanMethod(progress, method, done, total);
-    if (env->ExceptionCheck()) {
-        env->ExceptionClear();
-        return true;
-    }
-    return stop == JNI_TRUE;
 }
 
 void color_row(Job& job, int y, Scratch& scratch) {
@@ -512,6 +459,8 @@ void color_row(Job& job, int y, Scratch& scratch) {
     }
 }
 
+// Spectrum magnitudes of one row. Keeps them in clip.mags when it is set and
+// counts them in the histogram when the scratch has one.
 void mag_row(Job& job, int y, Scratch& scratch) {
     Clip& clip = *job.clip;
     const Plan& plan = *job.plan;
@@ -519,13 +468,15 @@ void mag_row(Job& job, int y, Scratch& scratch) {
         for (int c = 0; c < 3; c++) {
             load_series(clip, c, y, x, plan.n, scratch.series);
             filter_series(plan, scratch, scratch.series, 3, job.fps, job.cutoff, job.low, job.high, job.gain, scratch.ch[0], 0);
-            float* dest = clip.mags + (((size_t)c * clip.h + y) * clip.w + x) * plan.bins;
-            for (int k = 0; k < plan.bins; k++) dest[k] = scratch.ch[0][k];
+            const float* mags = scratch.ch[0];
+            if (clip.mags) {
+                float* dest = clip.mags + (((size_t)c * clip.h + y) * clip.w + x) * plan.bins;
+                std::memcpy(dest, mags, (size_t)plan.bins * sizeof(float));
+            }
             if (scratch.hist) {
                 for (int k : job.bins) {
                     if (k <= 0) continue;
-                    float mag = dest[k];
-                    int bin = (int)((mag / 24.f) * 4095.f);
+                    int bin = (int)((mags[k] / 24.f) * 4095.f);
                     if (bin < 0) bin = 0;
                     if (bin > 4095) bin = 4095;
                     scratch.hist[bin]++;
@@ -538,7 +489,9 @@ void mag_row(Job& job, int y, Scratch& scratch) {
 void paint_row(Job& job, int y, Scratch& scratch) {
     Clip& clip = *job.clip;
     const Plan& plan = *job.plan;
-    float ref = job.ref < 1e-6f ? 1e-6f : job.ref;
+    float floor = job.floor;
+    float span = job.ref - floor;
+    if (span < 1e-6f) span = 1e-6f;
     float bright = job.gain > 0.0 ? (float)job.gain : 1.f;
     int frames = (int)job.bins.size();
     for (int x = 0; x < clip.w; x++) {
@@ -547,7 +500,7 @@ void paint_row(Job& job, int y, Scratch& scratch) {
             int r = 0, g = 0, b = 0;
             for (int c = 0; c < 3; c++) {
                 float mag = clip.mags[(((size_t)c * clip.h + y) * clip.w + x) * plan.bins + k];
-                float scaled = mag / ref * bright;
+                float scaled = (mag - floor) / span * bright;
                 if (scaled < 0.f) scaled = 0.f;
                 if (scaled > 1.f) scaled = 1.f;
                 int value = (int)(scaled * 255.f);
@@ -568,7 +521,14 @@ void paint_row(Job& job, int y, Scratch& scratch) {
     (void)scratch;
 }
 
-int run_parallel(JNIEnv* env, jobject progress, jmethodID method, Job& job, bool with_hist, const std::function<void(Job&, int, Scratch&)>& body) {
+void spectrum_row(Job& job, int y, Scratch& scratch) {
+    mag_row(job, y, scratch);
+    paint_row(job, y, scratch);
+}
+
+// Runs body over every row of the current band. Progress is reported as
+// base + finished rows out of total, always from the calling thread.
+int run_parallel(const Progress& progress, Job& job, bool with_hist, void (*body)(Job&, int, Scratch&), int base, int total) {
     int height = job.clip->h;
     int workers = worker_count(height);
     job.next.store(0);
@@ -598,26 +558,27 @@ int run_parallel(JNIEnv* env, jobject progress, jmethodID method, Job& job, bool
             job.finished.fetch_add(1);
         });
     }
+    auto report = [&](int done) { return progress ? progress(base + done, total) : false; };
     while (job.finished.load() < workers) {
-        bool stop = call_progress(env, progress, method, job.done.load(), height);
-        if (stop) job.cancel.store(true);
+        if (report(job.done.load())) job.cancel.store(true);
         if (job.done.load() >= height && !job.cancel.load()) break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
     }
     for (auto& thread : threads) {
         if (thread.joinable()) thread.join();
     }
-    call_progress(env, progress, method, job.done.load(), height);
+    if (report(job.done.load())) job.cancel.store(true);
     if (job.failed.load()) return -2;
-    if (job.cancel.load() && job.done.load() < height) return -5;
+    if (job.cancel.load()) return -5;
     return 0;
 }
 
-float percentile_ref(const int* hist) {
+// Magnitude at quantile q of the histogram (bins span 0..24).
+float hist_quantile(const int* hist, double q) {
     long long total = 0;
     for (int i = 0; i < 4096; i++) total += hist[i];
-    if (total <= 0) return 1.f;
-    long long target = (long long)(0.995 * (double)total);
+    if (total <= 0) return 0.f;
+    long long target = (long long)(q * (double)total);
     if (target < 1) target = 1;
     long long acc = 0;
     int bin = 4095;
@@ -628,27 +589,86 @@ float percentile_ref(const int* hist) {
             break;
         }
     }
-    float ref = (float)((bin + 0.5) / 4095.0 * 24.0);
-    if (ref < 1e-6f) ref = 1e-6f;
-    return ref;
+    return (float)((bin + 0.5) / 4095.0 * 24.0);
 }
 
-int process_clip(JNIEnv* env, jobject progress, Clip& clip, float fps, int mode, float cutoff, float low, float high, float gain, int look) {
-    if (clip.count < 4) return -3;
-    shrink_samples(clip);
-    if (mode < 0 || mode > 3) return -1;
-    Plan plan;
-    if (!plan.init(clip.count)) return -2;
-    jmethodID method = nullptr;
-    if (progress != nullptr) {
-        method = env->GetMethodID(env->GetObjectClass(progress), "onRow", "(II)Z");
-        if (env->ExceptionCheck()) {
-            env->ExceptionClear();
-            method = nullptr;
-        }
+// Black at the median magnitude, white at the 99.5th percentile. Log magnitudes sit close
+// together, so scaling from zero turned almost every pixel white. Same rule as temporal.py.
+void spectrum_levels(const int* hist, float* floor, float* ref) {
+    float top = hist_quantile(hist, 0.995);
+    if (top < 1e-6f) top = 1.f;
+    float mid = hist_quantile(hist, 0.5);
+    if (top - mid <= 1e-6f) mid = 0.f;
+    *floor = mid;
+    *ref = top;
+}
+
+bool seek_to(std::FILE* file, int64_t offset) {
+#if defined(_WIN32)
+    return _fseeki64(file, offset, SEEK_SET) == 0;
+#else
+    return fseeko64(file, (off64_t)offset, SEEK_SET) == 0;
+#endif
+}
+
+struct BandBuffers {
+    uint8_t* samples = nullptr;
+    uint32_t* out = nullptr;
+    float* mags = nullptr;
+
+    void release() {
+        std::free(samples);
+        std::free(out);
+        std::free(mags);
+        samples = nullptr;
+        out = nullptr;
+        mags = nullptr;
     }
+
+    ~BandBuffers() { release(); }
+};
+
+struct OpenFiles {
+    std::FILE* src = nullptr;
+    std::FILE* dst = nullptr;
+
+    ~OpenFiles() {
+        if (src) std::fclose(src);
+        if (dst) std::fclose(dst);
+    }
+};
+
+// Filters the whole clip as one timeline.
+// src: frames * height * width * 3 bytes (R, G, B), frame after frame.
+// dst: output frames * height * width ARGB words (little endian), frame after frame.
+// The picture is cut into bands of rows so that memory stays near budget bytes,
+// but every pixel always sees all frames. forced_rows > 0 fixes the band height.
+// Returns the number of output frames, or -1 bad input, -2 no memory,
+// -3 too few frames, -5 stopped, -6 file error.
+int filter_files(
+    const char* src_path,
+    const char* dst_path,
+    int w,
+    int h,
+    int n,
+    float fps,
+    int mode,
+    float cutoff,
+    float low,
+    float high,
+    float gain,
+    int look,
+    long long budget,
+    int forced_rows,
+    const Progress& progress
+) {
+    if (w < 2 || h < 2 || w > 4096 || h > 4096) return -1;
+    if (mode < 0 || mode > 3) return -1;
+    if (n < 4) return -3;
+    if (n > 20000) return -1;
+    Plan plan;
+    if (!plan.init(n)) return -2;
     Job job;
-    job.clip = &clip;
     job.plan = &plan;
     job.mode = mode;
     job.fps = fps < 1.f ? 30.0 : (double)fps;
@@ -657,7 +677,6 @@ int process_clip(JNIEnv* env, jobject progress, Clip& clip, float fps, int mode,
     job.high = high;
     job.gain = gain;
     job.look = look;
-    int code = 0;
     if (mode == 3) {
         if (job.high > job.low) {
             for (int k = 0; k < plan.bins; k++) {
@@ -681,53 +700,113 @@ int process_clip(JNIEnv* env, jobject progress, Clip& clip, float fps, int mode,
             job.bins.resize(plan.bins);
             for (int k = 0; k < plan.bins; k++) job.bins[k] = k;
         }
-        int frames = (int)job.bins.size();
-        size_t mag_n = (size_t)3 * clip.h * clip.w * plan.bins;
-        clip.mags = (float*)std::malloc(mag_n * sizeof(float));
-        if (!clip.mags) return -2;
-        code = run_parallel(env, progress, method, job, true, mag_row);
-        if (code != 0) {
-            std::free(clip.mags);
-            clip.mags = nullptr;
-            return code;
+    }
+    const int out_frames = mode == 3 ? (int)job.bins.size() : n;
+    const size_t row_src = (size_t)w * 3u;
+    const size_t row_dst = (size_t)w * 4u;
+    const size_t row_mags = mode == 3 ? (size_t)3 * w * plan.bins * sizeof(float) : 0;
+    const size_t per_row = (size_t)n * row_src + (size_t)out_frames * row_dst + row_mags;
+    long long want = budget > 0 ? budget : (48LL << 20);
+    long long fit = want / (long long)per_row;
+    int rows = forced_rows > 0 ? forced_rows : (int)std::min<long long>(std::max<long long>(fit, 1), h);
+    if (rows > h) rows = h;
+
+    BandBuffers buf;
+    while (true) {
+        buf.samples = (uint8_t*)std::malloc((size_t)n * rows * row_src);
+        buf.out = (uint32_t*)std::malloc((size_t)out_frames * rows * row_dst);
+        if (mode == 3) buf.mags = (float*)std::malloc((size_t)rows * row_mags);
+        if (buf.samples && buf.out && (mode != 3 || buf.mags)) break;
+        buf.release();
+        if (rows <= 1) return -2;
+        rows /= 2;
+    }
+    LOGI("filter %dx%d frames=%d out=%d rows=%d\n", w, h, n, out_frames, rows);
+
+    OpenFiles files;
+    files.src = std::fopen(src_path, "rb");
+    if (!files.src) return -6;
+    files.dst = std::fopen(dst_path, "w+b");
+    if (!files.dst) return -6;
+
+    const int64_t src_frame = (int64_t)h * (int64_t)row_src;
+    const int64_t dst_frame = (int64_t)h * (int64_t)row_dst;
+    Clip clip;
+    clip.w = w;
+    clip.count = n;
+    clip.samples = buf.samples;
+    clip.out = buf.out;
+    job.clip = &clip;
+
+    auto read_band = [&](int y0, int r) {
+        size_t block = (size_t)r * row_src;
+        for (int t = 0; t < n; t++) {
+            if (!seek_to(files.src, (int64_t)t * src_frame + (int64_t)y0 * (int64_t)row_src)) return false;
+            if (std::fread(buf.samples + (size_t)t * block, 1, block, files.src) != block) return false;
         }
-        job.ref = percentile_ref(job.total_hist);
-        size_t out_n = (size_t)frames * clip.w * clip.h;
-        clip.out = (uint32_t*)std::malloc(out_n * sizeof(uint32_t));
-        if (!clip.out) {
-            std::free(clip.mags);
-            clip.mags = nullptr;
-            return -2;
+        return true;
+    };
+    auto write_band = [&](int y0, int r) {
+        size_t pixels = (size_t)r * w;
+        for (int t = 0; t < out_frames; t++) {
+            if (!seek_to(files.dst, (int64_t)t * dst_frame + (int64_t)y0 * (int64_t)row_dst)) return false;
+            if (std::fwrite(buf.out + (size_t)t * pixels, sizeof(uint32_t), pixels, files.dst) != pixels) return false;
         }
-        job.cancel.store(false);
-        code = run_parallel(env, progress, method, job, false, paint_row);
-        std::free(clip.mags);
+        return true;
+    };
+
+    const int total = mode == 3 ? 2 * h : h;
+    int code = 0;
+    if (mode == 3) {
+        // First pass: one brightness reference for the whole clip.
         clip.mags = nullptr;
-        if (code != 0) {
-            std::free(clip.out);
-            clip.out = nullptr;
-            return code;
+        for (int y0 = 0; y0 < h; y0 += rows) {
+            int r = std::min(rows, h - y0);
+            clip.h = r;
+            if (!read_band(y0, r)) return -6;
+            code = run_parallel(progress, job, true, mag_row, y0, total);
+            if (code != 0) return code;
         }
-        clip.out_frames = frames;
-        std::free(clip.samples);
-        clip.samples = nullptr;
-        clip.capacity = 0;
-        return frames;
+        spectrum_levels(job.total_hist, &job.floor, &job.ref);
+        clip.mags = buf.mags;
+        for (int y0 = 0; y0 < h; y0 += rows) {
+            int r = std::min(rows, h - y0);
+            clip.h = r;
+            if (!read_band(y0, r)) return -6;
+            code = run_parallel(progress, job, false, spectrum_row, h + y0, total);
+            if (code != 0) return code;
+            if (!write_band(y0, r)) return -6;
+        }
+    } else {
+        for (int y0 = 0; y0 < h; y0 += rows) {
+            int r = std::min(rows, h - y0);
+            clip.h = r;
+            if (!read_band(y0, r)) return -6;
+            code = run_parallel(progress, job, false, color_row, y0, total);
+            if (code != 0) return code;
+            if (!write_band(y0, r)) return -6;
+        }
     }
-    size_t out_n = (size_t)plan.n * clip.w * clip.h;
-    clip.out = (uint32_t*)std::malloc(out_n * sizeof(uint32_t));
-    if (!clip.out) return -2;
-    code = run_parallel(env, progress, method, job, false, color_row);
-    if (code != 0) {
-        std::free(clip.out);
-        clip.out = nullptr;
-        return code;
+    std::FILE* dst = files.dst;
+    files.dst = nullptr;
+    if (std::fclose(dst) != 0) return -6;
+    return out_frames;
+}
+
+}  // namespace
+
+#ifndef FFT_STANDALONE
+
+namespace {
+
+bool call_progress(JNIEnv* env, jobject progress, jmethodID method, int done, int total) {
+    if (progress == nullptr || method == nullptr) return false;
+    jboolean stop = env->CallBooleanMethod(progress, method, done, total);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return true;
     }
-    clip.out_frames = plan.n;
-    std::free(clip.samples);
-    clip.samples = nullptr;
-    clip.capacity = 0;
-    return plan.n;
+    return stop == JNI_TRUE;
 }
 
 }  // namespace
@@ -737,33 +816,15 @@ Java_com_temporalfpt_app_NativeFilter_selfTest(JNIEnv*, jclass) {
     return temporal_self_test();
 }
 
-extern "C" JNIEXPORT jlong JNICALL
-Java_com_temporalfpt_app_NativeFilter_create(JNIEnv*, jclass, jint width, jint height, jint capacity) {
-    if (width < 2 || height < 2 || capacity < 4 || width > 2000 || height > 2000 || capacity > 2000) return 0;
-    auto* clip = new Clip();
-    clip->w = width;
-    clip->h = height;
-    clip->limit = capacity;
-    return (jlong)clip;
-}
-
-extern "C" JNIEXPORT jboolean JNICALL
-Java_com_temporalfpt_app_NativeFilter_push(JNIEnv* env, jclass, jlong handle, jintArray pixels) {
-    auto* clip = (Clip*)handle;
-    if (clip == nullptr || pixels == nullptr) return JNI_FALSE;
-    if (env->GetArrayLength(pixels) < clip->w * clip->h) return JNI_FALSE;
-    jint* data = env->GetIntArrayElements(pixels, nullptr);
-    if (data == nullptr) return JNI_FALSE;
-    bool ok = push_frame(*clip, data);
-    env->ReleaseIntArrayElements(pixels, data, JNI_ABORT);
-    return ok ? JNI_TRUE : JNI_FALSE;
-}
-
 extern "C" JNIEXPORT jint JNICALL
-Java_com_temporalfpt_app_NativeFilter_process(
+Java_com_temporalfpt_app_NativeFilter_filterFiles(
     JNIEnv* env,
     jclass,
-    jlong handle,
+    jstring src,
+    jstring dst,
+    jint width,
+    jint height,
+    jint frames,
     jfloat fps,
     jint mode,
     jfloat cutoff,
@@ -771,39 +832,102 @@ Java_com_temporalfpt_app_NativeFilter_process(
     jfloat high,
     jfloat gain,
     jint look,
+    jlong budget,
     jobject progress
 ) {
-    auto* clip = (Clip*)handle;
-    if (clip == nullptr) return -1;
-    return process_clip(env, progress, *clip, fps, mode, cutoff, low, high, gain, look);
-}
-
-extern "C" JNIEXPORT void JNICALL
-Java_com_temporalfpt_app_NativeFilter_copyFrame(JNIEnv* env, jclass, jlong handle, jint index, jintArray dest) {
-    auto* clip = (Clip*)handle;
-    if (clip == nullptr || clip->out == nullptr || dest == nullptr) return;
-    if (index < 0 || index >= clip->out_frames) return;
-    if (env->GetArrayLength(dest) < clip->w * clip->h) return;
-    jint* data = env->GetIntArrayElements(dest, nullptr);
-    if (data == nullptr) return;
-    std::memcpy(data, clip->out + (size_t)index * clip->w * clip->h, (size_t)clip->w * clip->h * sizeof(uint32_t));
-    env->ReleaseIntArrayElements(dest, data, 0);
-}
-
-extern "C" JNIEXPORT void JNICALL
-Java_com_temporalfpt_app_NativeFilter_destroy(JNIEnv*, jclass, jlong handle) {
-    auto* clip = (Clip*)handle;
-    if (clip == nullptr) return;
-    std::free(clip->samples);
-    std::free(clip->out);
-    std::free(clip->mags);
-    delete clip;
+    if (src == nullptr || dst == nullptr) return -1;
+    jmethodID method = nullptr;
+    if (progress != nullptr) {
+        method = env->GetMethodID(env->GetObjectClass(progress), "onRow", "(II)Z");
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            method = nullptr;
+        }
+    }
+    const char* src_path = env->GetStringUTFChars(src, nullptr);
+    const char* dst_path = env->GetStringUTFChars(dst, nullptr);
+    int code = -1;
+    if (src_path != nullptr && dst_path != nullptr) {
+        Progress report = [&](int done, int total) { return call_progress(env, progress, method, done, total); };
+        code = filter_files(src_path, dst_path, width, height, frames, fps, mode, cutoff, low, high, gain, look, budget, 0, report);
+    }
+    if (src_path != nullptr) env->ReleaseStringUTFChars(src, src_path);
+    if (dst_path != nullptr) env->ReleaseStringUTFChars(dst, dst_path);
+    return code;
 }
 
 #else
 
+namespace {
+
+bool read_all(const char* path, std::vector<uint8_t>& data) {
+    std::FILE* file = std::fopen(path, "rb");
+    if (!file) return false;
+    data.clear();
+    uint8_t chunk[4096];
+    size_t got = 0;
+    while ((got = std::fread(chunk, 1, sizeof(chunk), file)) > 0) data.insert(data.end(), chunk, chunk + got);
+    std::fclose(file);
+    return true;
+}
+
+// Cutting the picture into bands must give exactly the same frames as one band.
+int band_test() {
+    const int w = 7, h = 11, n = 37;
+    const char* src = "fft_band_src.bin";
+    const char* one = "fft_band_one.bin";
+    const char* cut = "fft_band_cut.bin";
+    std::FILE* file = std::fopen(src, "wb");
+    if (!file) return 2000;
+    uint32_t seed = 12345u;
+    for (int t = 0; t < n; t++) {
+        for (int i = 0; i < w * h * 3; i++) {
+            seed = seed * 1664525u + 1013904223u;
+            double wave = std::sin(2.0 * kPi * 3.0 * t / 30.0 + i * 0.1);
+            int v = (int)(120.0 + 40.0 * wave + (double)((seed >> 24) % 30));
+            std::fputc(v & 255, file);
+        }
+    }
+    std::fclose(file);
+    for (int mode = 0; mode <= 3; mode++) {
+        int a = filter_files(src, one, w, h, n, 30.f, mode, 2.f, 0.5f, 6.f, 3.f, 1, 0, h, nullptr);
+        if (a <= 0) return 2010 + mode;
+        std::vector<uint8_t> whole;
+        if (!read_all(one, whole) || whole.size() != (size_t)a * w * h * 4) return 2020 + mode;
+        for (int rows : {1, 2, 4}) {
+            int b = filter_files(src, cut, w, h, n, 30.f, mode, 2.f, 0.5f, 6.f, 3.f, 1, 0, rows, nullptr);
+            if (b != a) return 2030 + mode;
+            std::vector<uint8_t> parts;
+            if (!read_all(cut, parts) || parts != whole) return 2040 + mode;
+        }
+    }
+    // Default gain 3 must leave a picture: black below the median, not a white screen.
+    int spec = filter_files(src, one, w, h, n, 30.f, 3, 2.f, 0.5f, 6.f, 3.f, 0, 0, 0, nullptr);
+    if (spec <= 0) return 2050;
+    std::vector<uint8_t> painted;
+    if (!read_all(one, painted)) return 2051;
+    size_t white = 0, black = 0, values = 0;
+    for (size_t i = 0; i + 3 < painted.size(); i += 4) {
+        for (int c = 0; c < 3; c++) {
+            uint8_t v = painted[i + c];
+            if (v >= 250) white++;
+            if (v <= 5) black++;
+            values++;
+        }
+    }
+    if (values == 0 || white * 2 >= values) return 2052;
+    if (black * 10 <= values * 3) return 2053;
+    std::remove(src);
+    std::remove(one);
+    std::remove(cut);
+    return 0;
+}
+
+}  // namespace
+
 int main() {
     int code = temporal_self_test();
+    if (code == 0) code = band_test();
     if (code != 0) {
         std::fprintf(stderr, "fail %d\n", code);
         return 1;

@@ -1,5 +1,6 @@
 package com.temporalfpt.app
 
+import android.app.ActivityManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -27,6 +28,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -35,6 +37,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.RangeSlider
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
@@ -52,19 +55,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.material3.LocalTextStyle
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import java.io.File
-import java.util.ArrayDeque
 import java.util.concurrent.Executors
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
@@ -107,7 +104,6 @@ class FftSession(private val context: android.content.Context) {
     private val gate = ReentrantLock()
     @Volatile var cancel = false
     @Volatile private var closed = false
-    private var active = 0L
     private var ready = false
     private var store: FrameStore? = null
     var width = 0
@@ -130,10 +126,13 @@ class FftSession(private val context: android.content.Context) {
     ) {
         cancel = false
         executor.execute {
-            var handle = 0L
             var decoder: VideoDecoder? = null
             var encoder: Mp4Encoder? = null
+            var sink: RgbSink? = null
             var preview: FrameStore? = null
+            var accepted = false
+            val sourceFile = File(context.cacheDir, "temporal-fft-source.raw")
+            val outFile = File(context.cacheDir, "temporal-fft-preview.raw")
             try {
                 val check = NativeFilter.selfTest()
                 if (check != 0) error(tr("Проверката на сметката не мина ($check).", "The check failed ($check)."))
@@ -141,18 +140,12 @@ class FftSession(private val context: android.content.Context) {
                 decoder = VideoDecoder(context, uri)
                 val metaFps = decoder.fps
                 val tenUs = (MAX_SECONDS * 1_000_000f).toLong()
-                val pending = ArrayDeque<IntArray>()
                 var streak = 0
                 var frameW = 0
                 var frameH = 0
                 var readCount = 0
                 var firstUs = Long.MIN_VALUE
                 var lastUs = 0L
-                var pastTime = false
-                var reachedEnd = false
-                var ceiling = 2000
-                var carryLeft = 0
-                var prevTail: Array<IntArray>? = null
                 fun coveredSec(): Float {
                     val span = lastUs - firstUs
                     val seconds = if (readCount > 1 && span > 0) span / 1_000_000f else readCount / metaFps
@@ -182,134 +175,89 @@ class FftSession(private val context: android.content.Context) {
                     if (frameW == 0) {
                         frameW = frame.width
                         frameH = frame.height
-                        val file = File(context.cacheDir, "temporal-fft-preview.raw")
-                        if (file.exists()) file.delete()
-                        preview = FrameStore(file, frameW, frameH)
+                        if (sourceFile.exists()) sourceFile.delete()
+                        sink = RgbSink(sourceFile, frameW, frameH)
                     } else if (frame.width != frameW || frame.height != frameH) {
                         frame = fitFrame(frame, frameW, frameH)
                     }
-                    pending.add(frame.pixels)
+                    sink!!.append(frame.pixels)
                     readCount++
                     lastUs = item.timeUs
                     val fraction = if (elapsed > 0) 0.55f * elapsed / tenUs else 0.55f * readCount / (metaFps * MAX_SECONDS)
                     main.post { onProgress(fraction.coerceIn(0f, 0.55f), coveredSec()) }
                     return true
                 }
-                while (!cancel && (!(pastTime || reachedEnd) || pending.size >= 4)) {
-                    if ((pastTime || reachedEnd) && pending.size < 4) break
-                    val limit = chunkLimit(frameW, frameH, mode).coerceAtMost(ceiling).coerceAtLeast(8)
-                    val batch = ArrayList<IntArray>()
-                    var fresh = 0
-                    while (batch.size < limit && !cancel) {
-                        if (pending.isNotEmpty()) {
-                            batch.add(pending.removeFirst())
-                            if (carryLeft > 0) carryLeft-- else fresh++
-                            continue
-                        }
-                        if (pastTime || reachedEnd) break
-                        when (val item = nextPiece()) {
-                            is Decoded.Frame -> if (takeFrame(item)) fresh++ else pastTime = true
-                            is Decoded.End -> reachedEnd = true
-                            is Decoded.Pending -> Unit
-                        }
-                        if (pastTime || reachedEnd) break
+                // Read the first 10 seconds to a file. The filter then sees all of them at once.
+                reading@ while (!cancel) {
+                    when (val item = nextPiece()) {
+                        is Decoded.Frame -> if (!takeFrame(item)) break@reading
+                        is Decoded.End -> break@reading
+                        is Decoded.Pending -> Unit
                     }
-                    if (cancel) break
-                    if (fresh == 0) break
-                    if (batch.size < 4) {
-                        if (preview == null || preview!!.count == 0) error(tr("Твърде малко кадри.", "Too few frames."))
-                        break
-                    }
-                    val span = lastUs - firstUs
-                    val clipFps = if (readCount > 1 && span > 0) {
-                        ((readCount - 1) * 1_000_000f / span).coerceIn(1f, 240f)
-                    } else {
-                        metaFps
-                    }
-                    val processed = filterChunk(batch, frameW, frameH, clipFps, mode, cutoff, low, high, gain, look) { done, total ->
-                        if (total > 0) {
-                            val fraction = 0.55f + 0.25f * done / total
-                            main.post { onProgress(fraction.coerceIn(0.55f, 0.8f), coveredSec()) }
-                        }
-                        cancel
-                    }
-                    handle = processed.handle
-                    if (cancel || processed.code == -5) break
-                    if (processed.code < 0) {
-                        error(
-                            when (processed.code) {
-                                -2 -> tr("Няма достатъчно памет за този клип.", "Not enough memory for this clip.")
-                                -3 -> tr("Твърде малко кадри.", "Too few frames.")
-                                else -> tr("Филтърът спря с код ${processed.code}.", "The filter stopped with code ${processed.code}.")
-                            },
-                        )
-                    }
-                    val used = processed.used
-                    if (used < batch.size) ceiling = used.coerceAtLeast(8)
-                    val isLast = (pastTime || reachedEnd || fresh == 0) && used == batch.size
-                    var seam = if (mode == 3) 0 else (clipFps * 0.5f).roundToInt()
-                    if (seam >= used / 2) seam = used / 4
-                    if (seam < 0) seam = 0
-                    val saved = preview ?: error(tr("Грешка", "Error"))
-                    val scratch = IntArray(frameW * frameH)
-                    val tail = prevTail
-                    val overlap = if (tail == null) 0 else minOf(tail.size, processed.produced)
-                    val end = if (isLast || seam <= 0) processed.produced else maxOf(overlap, processed.produced - seam)
-                    val keptTail = ArrayList<IntArray>()
-                    for (index in 0 until processed.produced) {
-                        NativeFilter.copyFrame(handle, index, scratch)
-                        when {
-                            tail != null && index < overlap -> {
-                                val weight = (index + 1f) / (overlap + 1f)
-                                saved.append(blend(tail[index], scratch, weight))
-                            }
-                            index < end -> saved.append(scratch)
-                            else -> keptTail.add(scratch.copyOf())
-                        }
-                    }
-                    if (handle != 0L) {
-                        NativeFilter.destroy(handle)
-                        handle = 0L
-                    }
-                    prevTail = if (keptTail.isEmpty()) null else keptTail.toTypedArray()
-                    val rebuilt = ArrayDeque<IntArray>()
-                    val kept = if (!isLast && seam > 0) seam else 0
-                    if (kept > 0) {
-                        for (index in used - kept until used) rebuilt.add(batch[index])
-                    }
-                    for (index in used until batch.size) rebuilt.add(batch[index])
-                    pending.clear()
-                    rebuilt.forEach { pending.add(it) }
-                    carryLeft = kept
-                    if (isLast) break
                 }
-                prevTail?.forEach { frame -> preview?.append(frame) }
-                prevTail = null
+                val frames = sink?.count ?: 0
+                sink?.close()
+                sink = null
                 decoder.close()
                 decoder = null
                 if (cancel) {
                     main.post { onDone(tr("Спряно.", "Stopped.")) }
                     return@execute
                 }
-                val saved = preview
-                if (saved == null || saved.count < 1) error(tr("Твърде малко кадри.", "Too few frames."))
+                if (frames < 4) error(tr("Твърде малко кадри.", "Too few frames."))
                 val span = lastUs - firstUs
                 val clipFps = if (readCount > 1 && span > 0) {
                     ((readCount - 1) * 1_000_000f / span).coerceIn(1f, 240f)
                 } else {
                     metaFps
                 }
-                var accepted = false
+                if (outFile.exists()) outFile.delete()
+                val produced = NativeFilter.filterFiles(
+                    sourceFile.absolutePath,
+                    outFile.absolutePath,
+                    frameW,
+                    frameH,
+                    frames,
+                    clipFps,
+                    mode,
+                    cutoff,
+                    low,
+                    high,
+                    gain,
+                    look,
+                    filterBudget(),
+                ) { done, total ->
+                    if (total > 0) {
+                        val fraction = 0.55f + 0.25f * done / total
+                        main.post { onProgress(fraction.coerceIn(0.55f, 0.8f), coveredSec()) }
+                    }
+                    cancel
+                }
+                sourceFile.delete()
+                if (cancel || produced == -5) {
+                    main.post { onDone(tr("Спряно.", "Stopped.")) }
+                    return@execute
+                }
+                if (produced < 1) {
+                    error(
+                        when (produced) {
+                            -2 -> tr("Няма достатъчно памет за този клип.", "Not enough memory for this clip.")
+                            -3 -> tr("Твърде малко кадри.", "Too few frames.")
+                            -6 -> tr("Няма място за временните файлове.", "Not enough storage for the temporary files.")
+                            else -> tr("Филтърът спря с код $produced.", "The filter stopped with code $produced.")
+                        },
+                    )
+                }
+                val saved = FrameStore(outFile, frameW, frameH, produced)
+                // Spectrum frames are frequencies, not moments: play them at a steady pace.
+                val outFps = if (mode == 3) SPECTRUM_FPS else clipFps
+                preview = saved
                 gate.withLock {
                     if (closed) return@withLock
-                    if (active != 0L) {
-                        NativeFilter.destroy(active)
-                        active = 0L
-                    }
                     width = frameW
                     height = frameH
                     outFrames = saved.count
-                    fps = clipFps
+                    fps = outFps
                     store = saved
                     preview = null
                     ready = true
@@ -322,7 +270,7 @@ class FftSession(private val context: android.content.Context) {
                 val shown = saved.count
                 main.post { onReady(shown, frameW, frameH) }
                 val pixels = IntArray(frameW * frameH)
-                val writer = Mp4Encoder(context, frameW, frameH, clipFps)
+                val writer = Mp4Encoder(context, frameW, frameH, outFps)
                 encoder = writer
                 writer.start()
                 for (index in 0 until shown) {
@@ -363,17 +311,16 @@ class FftSession(private val context: android.content.Context) {
                     } catch (_: Exception) {
                     }
                 }
+                try {
+                    sink?.close()
+                } catch (_: Exception) {
+                }
+                sourceFile.delete()
                 val leftover = preview
                 preview = null
                 leftover?.close()
-                leftover?.file?.delete()
+                if (!accepted) outFile.delete()
                 gate.withLock {
-                    if (handle != 0L) NativeFilter.destroy(handle)
-                    if (closed && active != 0L) {
-                        NativeFilter.destroy(active)
-                        active = 0L
-                        ready = false
-                    }
                     if (closed) dropPreview(true)
                 }
             }
@@ -407,78 +354,13 @@ class FftSession(private val context: android.content.Context) {
         if (delete) saved.file.delete()
     }
 
-    private fun chunkLimit(width: Int, height: Int, mode: Int): Int {
-        if (width < 2 || height < 2) return 24
-        val frameBytes = width.toLong() * height * 4L
-        val budget = Runtime.getRuntime().maxMemory() / 5
-        val per = if (mode == 3) frameBytes * 2 else frameBytes
-        return (budget / per.coerceAtLeast(1)).toInt().coerceIn(8, 64)
+    // Native memory for one band of rows. The filter halves it by itself if it still does not fit.
+    private fun filterBudget(): Long {
+        val manager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val info = ActivityManager.MemoryInfo()
+        manager?.getMemoryInfo(info)
+        return (info.availMem / 8).coerceIn(16L shl 20, 96L shl 20)
     }
-}
-
-private data class ChunkProduct(val handle: Long, val used: Int, val produced: Int, val code: Int)
-
-private fun filterChunk(
-    frames: List<IntArray>,
-    width: Int,
-    height: Int,
-    fps: Float,
-    mode: Int,
-    cutoff: Float,
-    low: Float,
-    high: Float,
-    gain: Float,
-    look: Int,
-    progress: (Int, Int) -> Boolean,
-): ChunkProduct {
-    var count = frames.size.coerceAtMost(2000)
-    while (count >= 4) {
-        val handle = NativeFilter.create(width, height, count)
-        if (handle == 0L) {
-            count /= 2
-            continue
-        }
-        var pushed = 0
-        var failed = false
-        while (pushed < count) {
-            if (!NativeFilter.push(handle, frames[pushed])) {
-                failed = true
-                break
-            }
-            pushed++
-        }
-        if (failed) {
-            NativeFilter.destroy(handle)
-            count = pushed / 2
-            continue
-        }
-        val produced = NativeFilter.process(handle, fps, mode, cutoff, low, high, gain, look, progress)
-        if (produced == -2) {
-            NativeFilter.destroy(handle)
-            count /= 2
-            continue
-        }
-        if (produced < 0) {
-            NativeFilter.destroy(handle)
-            return ChunkProduct(0L, 0, 0, produced)
-        }
-        return ChunkProduct(handle, count, produced, produced)
-    }
-    return ChunkProduct(0L, 0, 0, -2)
-}
-
-private fun blend(from: IntArray, to: IntArray, weight: Float): IntArray {
-    val out = IntArray(from.size)
-    val stay = 1f - weight
-    for (index in from.indices) {
-        val left = from[index]
-        val right = to[index]
-        val red = (((left shr 16) and 255) * stay + ((right shr 16) and 255) * weight).roundToInt().coerceIn(0, 255)
-        val green = (((left shr 8) and 255) * stay + ((right shr 8) and 255) * weight).roundToInt().coerceIn(0, 255)
-        val blue = ((left and 255) * stay + (right and 255) * weight).roundToInt().coerceIn(0, 255)
-        out[index] = (0xFF shl 24) or (red shl 16) or (green shl 8) or blue
-    }
-    return out
 }
 
 @Composable
@@ -522,10 +404,16 @@ private fun FftScreen(onBusy: (Boolean) -> Unit) {
 
     LaunchedEffect(playing, frames, clipFps) {
         if (!playing || frames < 2) return@LaunchedEffect
-        val frameDelay = (1000f / clipFps.coerceIn(1f, 60f)).toLong().coerceAtLeast(16L)
+        // Follow the real clock: a 240 fps clip cannot show every frame, so some are skipped
+        // and one second of the clip still lasts one second.
+        val rate = clipFps.coerceAtLeast(1f)
+        val startFrame = if (frameIndex >= frames - 1) 0 else frameIndex
+        val startNanos = System.nanoTime()
         while (playing) {
-            delay(frameDelay)
-            showFrame(if (frameIndex >= frames - 1) 0 else frameIndex + 1)
+            delay(16L)
+            val elapsed = (System.nanoTime() - startNanos) / 1_000_000_000.0
+            val target = ((startFrame + (elapsed * rate).toLong()) % frames).toInt()
+            if (target != frameIndex) showFrame(target)
         }
     }
 
@@ -686,15 +574,25 @@ private fun FftScreen(onBusy: (Boolean) -> Unit) {
                     Modifier.weight(1f),
                 ) { look = if (look == 1) 0 else 1 }
             }
-            if (mode == 0 || mode == 1) {
-                LabeledSlider(tr("Граница", "Cutoff"), cutoff, 0.2f..12f, "${"%.1f".format(cutoff)} Hz") { cutoff = it }
-            }
-            if (mode == 2 || mode == 3) {
-                LabeledSlider(tr("Долна", "Low"), low, 0.1f..12f, "${"%.1f".format(low)} Hz") { low = it.coerceAtMost(high) }
-                LabeledSlider(tr("Горна", "High"), high, 0.2f..16f, "${"%.1f".format(high)} Hz") { high = it.coerceAtLeast(low) }
-            }
-            if (mode == 0 || mode == 2 || mode == 3) {
-                LabeledSlider(tr("Усилване", "Gain"), gain, 0.5f..8f, "${"%.1f".format(gain)}×") { gain = it }
+            // Always room for two rows, so the video keeps its size in every mode.
+            Column(modifier = Modifier.fillMaxWidth().height(SliderRow * 2)) {
+                if (mode == 0 || mode == 1) {
+                    CompactSlider(tr("Граница", "Cutoff"), cutoff, 0.2f..12f, "${"%.1f".format(cutoff)} Hz") { cutoff = it }
+                } else {
+                    CompactRange(
+                        tr("Честоти", "Range"),
+                        low,
+                        high,
+                        0.1f..16f,
+                        "${"%.1f".format(low)}–${"%.1f".format(high)} Hz",
+                    ) { from, to ->
+                        low = from
+                        high = to.coerceAtLeast(from + 0.1f)
+                    }
+                }
+                if (mode != 1) {
+                    CompactSlider(tr("Усилване", "Gain"), gain, 0.5f..8f, "${"%.1f".format(gain)}×") { gain = it }
+                }
             }
             val shownStatus = status.ifEmpty {
                 tr("До 480 px и 10 секунди. Звукът не се пренася.", "Up to 480 px and 10 seconds. Audio is not copied.")
@@ -735,38 +633,66 @@ private fun ActionButton(
 }
 
 @Composable
-private fun LabeledSlider(
+private fun CompactSlider(
     title: String,
     value: Float,
     range: ClosedFloatingPointRange<Float>,
     caption: String,
     onChange: (Float) -> Unit,
 ) {
-    Column(modifier = Modifier.fillMaxWidth()) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(title, color = Muted)
-            Text(caption, color = Color.White, fontSize = 13.sp, textAlign = TextAlign.End)
-        }
+    SliderLine(title, caption) {
         Slider(
             value = value.coerceIn(range.start, range.endInclusive),
             onValueChange = onChange,
             valueRange = range,
-            modifier = Modifier
-                .padding(horizontal = sliderSideInset())
-                .pullUp(10.dp),
+            modifier = Modifier.fillMaxWidth(),
         )
     }
 }
 
+/** Two thumbs on one line, for the lower and upper frequency. */
 @Composable
-private fun sliderSideInset(): Dp {
-    val prefix = rememberTextMeasurer().measure(text = "Из", style = LocalTextStyle.current).size.width
-    return with(LocalDensity.current) { prefix.toDp() }
+private fun CompactRange(
+    title: String,
+    from: Float,
+    to: Float,
+    range: ClosedFloatingPointRange<Float>,
+    caption: String,
+    onChange: (Float, Float) -> Unit,
+) {
+    val start = from.coerceIn(range.start, range.endInclusive)
+    val end = to.coerceIn(start, range.endInclusive)
+    SliderLine(title, caption) {
+        RangeSlider(
+            value = start..end,
+            onValueChange = { picked -> onChange(picked.start, picked.endInclusive) },
+            valueRange = range,
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
 }
+
+/** Name, slider and value on one line: half the height of a name above a slider. */
+@Composable
+private fun SliderLine(title: String, caption: String, slider: @Composable () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth().height(SliderRow),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(title, color = Muted, fontSize = 13.sp, maxLines = 1, softWrap = false, modifier = Modifier.width(78.dp))
+        Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) { slider() }
+        Text(
+            caption,
+            color = Color.White,
+            fontSize = 13.sp,
+            maxLines = 1,
+            textAlign = TextAlign.End,
+            modifier = Modifier.width(84.dp),
+        )
+    }
+}
+
+private val SliderRow = 34.dp
 
 private fun clock(frame: Int, fps: Float): String {
     val total = (frame / fps.coerceAtLeast(1f)).toInt().coerceAtLeast(0)
@@ -826,10 +752,3 @@ private fun CopyLine(value: String, context: Context) {
     )
 }
 
-private fun Modifier.pullUp(by: Dp): Modifier = layout { measurable, constraints ->
-    val placeable = measurable.measure(constraints)
-    val lift = by.roundToPx().coerceAtMost(placeable.height)
-    layout(placeable.width, placeable.height - lift) {
-        placeable.place(0, -lift)
-    }
-}

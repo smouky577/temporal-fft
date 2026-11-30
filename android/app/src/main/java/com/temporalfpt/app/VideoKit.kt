@@ -15,7 +15,9 @@ import android.net.Uri
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
+import java.io.BufferedOutputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -26,6 +28,9 @@ data class RawFrame(val pixels: IntArray, val width: Int, val height: Int)
 
 const val MAX_WIDTH = 480
 const val MAX_SECONDS = 10f
+
+// Frames per second of a saved spectrum. Same value as SPECTRUM_FPS in temporal.py.
+const val SPECTRUM_FPS = 10f
 
 private fun yuvToArgb(y: Int, u: Int, v: Int): Int {
     val c = y - 16
@@ -233,6 +238,16 @@ class VideoDecoder(context: Context, uri: Uri) {
     }
 }
 
+/**
+ * Bits per second for the saved video. The same bits per frame as before at 30 fps,
+ * so a 240 fps clip gets enough for every frame and does not jump at each key frame.
+ */
+internal fun bitRate(width: Int, height: Int, fps: Int): Int {
+    val pixels = width.toLong() * height
+    val perFrame = pixels * fps.coerceAtLeast(1) / 6
+    return perFrame.coerceAtLeast(pixels * 5).coerceAtMost(12_000_000L).toInt()
+}
+
 class Mp4Encoder(private val context: Context, private val width: Int, private val height: Int, fps: Float) {
     private var frameRate = fps.toInt().coerceIn(1, 240)
     private var encoder: MediaCodec? = null
@@ -267,16 +282,36 @@ class Mp4Encoder(private val context: Context, private val width: Int, private v
 
     private fun openCodec(rate: Int): Int {
         fun build(speed: Int): MediaCodec {
-            val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+            val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            // A steady bit rate: with the default variable one the encoder starves a still
+            // picture and every key frame shows as a small jump once a second.
+            val steady = try {
+                codec.codecInfo.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                    .encoderCapabilities.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
+            } catch (_: Exception) {
+                false
+            }
+            fun format(cbr: Boolean) = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, colorFormat)
-                setInteger(MediaFormat.KEY_BIT_RATE, width * height * 5)
+                setInteger(MediaFormat.KEY_BIT_RATE, bitRate(width, height, speed))
                 setInteger(MediaFormat.KEY_FRAME_RATE, speed)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                if (cbr) setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
             }
-            return MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC).also {
-                it.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                it.start()
+            try {
+                try {
+                    codec.configure(format(steady), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                } catch (refused: Exception) {
+                    if (!steady) throw refused
+                    codec.reset()
+                    codec.configure(format(false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                }
+                codec.start()
+            } catch (failed: Throwable) {
+                codec.release()
+                throw failed
             }
+            return codec
         }
         return try {
             encoder = build(rate)
@@ -428,11 +463,36 @@ class Mp4Encoder(private val context: Context, private val width: Int, private v
     }
 }
 
-internal class FrameStore(val file: File, private val width: Int, private val height: Int) {
+/** Decoded frames as plain R, G, B bytes, the layout NativeFilter.filterFiles reads. */
+internal class RgbSink(val file: File, private val width: Int, private val height: Int) {
+    private val out = BufferedOutputStream(FileOutputStream(file), 1 shl 16)
+    private val bytes = ByteArray(width * height * 3)
+    var count = 0
+        private set
+
+    fun append(pixels: IntArray) {
+        var at = 0
+        for (index in 0 until width * height) {
+            val p = pixels[index]
+            bytes[at] = (p shr 16).toByte()
+            bytes[at + 1] = (p shr 8).toByte()
+            bytes[at + 2] = p.toByte()
+            at += 3
+        }
+        out.write(bytes)
+        count++
+    }
+
+    fun close() {
+        out.close()
+    }
+}
+
+internal class FrameStore(val file: File, private val width: Int, private val height: Int, frames: Int = 0) {
     private val raf = RandomAccessFile(file, "rw")
     private val bytes = width * height * 4
     private val buf = ByteBuffer.allocate(bytes).order(ByteOrder.LITTLE_ENDIAN)
-    var count = 0
+    var count = frames
         private set
 
     fun append(pixels: IntArray) {
