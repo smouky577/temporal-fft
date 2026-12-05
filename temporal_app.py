@@ -9,6 +9,7 @@ import ctypes
 import os
 import sys
 import threading
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox
 
@@ -226,6 +227,16 @@ def show_about(root: tk.Tk) -> None:
     window.focus_set()
 
 
+def open_player(path: str) -> cv2.VideoCapture:
+    """A capture for the player. The video card decodes if it can: a 240 fps phone clip
+    has to skip through 240 frames a second, and that is about 2 times faster there."""
+    capture = cv2.VideoCapture(path, cv2.CAP_FFMPEG, [cv2.CAP_PROP_HW_ACCELERATION, cv2.VIDEO_ACCELERATION_ANY])
+    if capture.isOpened():
+        return capture
+    capture.release()
+    return cv2.VideoCapture(path)
+
+
 class TemporalApp:
     def __init__(self, visible: bool = True) -> None:
         enable_dpi_awareness()
@@ -250,6 +261,7 @@ class TemporalApp:
         self.play_index = 0
         self.play_fps = 30.0
         self.playing = False
+        self._play_start = (0.0, 0)
         self.play_after = None
         self.capture = None
         self.capture_pos = -1
@@ -705,7 +717,7 @@ class TemporalApp:
         )
         if not path:
             return
-        capture = cv2.VideoCapture(path)
+        capture = open_player(path)
         if not capture.isOpened():
             messagebox.showerror("Temporal FFT", self.t("cannot_open"))
             return
@@ -776,10 +788,16 @@ class TemporalApp:
             return None
         if self.capture is None or not self.capture.isOpened() or self._capture_path != media:
             self._close_capture()
-            self.capture = cv2.VideoCapture(media)
+            self.capture = open_player(media)
             self._capture_path = media
             self.capture_pos = 0
-        if self.capture_pos != index:
+        if self.capture_pos < index <= self.capture_pos + 30:
+            # A short skip forward (fast clips while playing): grab() is much cheaper than a seek.
+            while self.capture_pos < index:
+                if not self.capture.grab():
+                    return None
+                self.capture_pos += 1
+        elif self.capture_pos != index:
             self.capture.set(cv2.CAP_PROP_POS_FRAMES, index)
         ok, frame = self.capture.read()
         if not ok or frame is None:
@@ -818,6 +836,9 @@ class TemporalApp:
             return
         self.playing = True
         self._paint_play()
+        start = 0 if self.play_index >= self._play_count() - 1 else self.play_index
+        self._move_to(start)
+        self._play_start = (time.perf_counter(), start)
         self._play_tick()
 
     def _stop_play(self) -> None:
@@ -835,10 +856,18 @@ class TemporalApp:
         if count < 2:
             self._stop_play()
             return
-        nxt = 0 if self.play_index >= count - 1 else self.play_index + 1
-        self._move_to(nxt)
-        delay = max(16, int(1000 / max(1.0, min(60.0, self.play_fps))))
-        self.play_after = self.root.after(delay, self._play_tick)
+        # Follow the real clock and skip frames: a 240 fps clip cannot be drawn 240 times a second.
+        fps = self.play_fps if self.play_fps >= 1 else 30.0
+        t0, i0 = self._play_start
+        now = time.perf_counter()
+        target = i0 + int((now - t0) * fps)
+        if target >= count:
+            t0, i0, target = now, 0, 0
+            self._play_start = (t0, i0)
+        if target != self.play_index:
+            self._move_to(target)
+        wait = (target + 1 - i0) / fps - (time.perf_counter() - t0)
+        self.play_after = self.root.after(max(5, int(wait * 1000)), self._play_tick)
 
     def _on_seek(self, _value=None) -> None:
         if self._seeking:

@@ -961,6 +961,8 @@ def _self_test() -> None:
 
     exe = find_ffmpeg()
     if exe is None:
+        # The exe carries its own ffmpeg (build_exe.py); there a missing one is a broken build.
+        assert not getattr(sys, "frozen", False), "the exe has no ffmpeg"
         print("audio test skipped: no ffmpeg")
     else:
         hidden = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
