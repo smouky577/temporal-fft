@@ -6,7 +6,7 @@
 
 ## Телефон
 
-Свали **Temporal-FFT-1.9.apk** от [Releases](https://github.com/smouky577/temporal-fft/releases) и го инсталирай. Ако Android попита, разреши инсталация от този файл.
+Свали **Temporal-FFT-2.0.apk** от [Releases](https://github.com/smouky577/temporal-fft/releases) и го инсталирай. Ако Android попита, разреши инсталация от този файл.
 
 Кодът за телефона е в папката `android`.
 
@@ -22,7 +22,7 @@
 
 Най-лесно: свали **Temporal-FFT-2.0.exe** от [Releases](https://github.com/smouky577/temporal-fft/releases) и го пусни с двоен клик. Не трябва Python и нищо не се инсталира, а звукът също работи. Файлът е около 113 MB и тръгва за няколко секунди, защото първо се разархивира. Ако Windows покаже „Windows protected your PC“, натисни „More info“ → „Run anyway“.
 
-Друг начин, ако имаш Python: свали **Temporal-FFT-Windows-1.9.zip** от [Releases](https://github.com/smouky577/temporal-fft/releases). Цъкни върху името на zip файла. Той се сваля цял.
+Друг начин, ако имаш Python: свали **Temporal-FFT-Windows-2.0.zip** от [Releases](https://github.com/smouky577/temporal-fft/releases). Цъкни върху името на zip файла. Той се сваля цял.
 
 Не отваряй `temporal_app.py` и `temporal.py` в сайта и не копирай текста в нов файл. Така файловете само се показват, не се свалят.
 
@@ -75,7 +75,7 @@ There is a phone app and a Windows app. The clip and the save location are chose
 
 ## Phone
 
-Download **Temporal-FFT-1.9.apk** from [Releases](https://github.com/smouky577/temporal-fft/releases) and install it. Allow installation from this file if Android asks.
+Download **Temporal-FFT-2.0.apk** from [Releases](https://github.com/smouky577/temporal-fft/releases) and install it. Allow installation from this file if Android asks.
 
 The phone source is in the `android` folder.
 
@@ -91,7 +91,7 @@ The frames are kept in a temporary file on the phone: about 0.8 GB for 30 second
 
 Easiest: download **Temporal-FFT-2.0.exe** from [Releases](https://github.com/smouky577/temporal-fft/releases) and double-click it. No Python is needed, nothing is installed, and the sound works too. The file is about 113 MB and takes a few seconds to start, because it unpacks itself first. If Windows shows "Windows protected your PC", click "More info" → "Run anyway".
 
-Another way, if you have Python: download **Temporal-FFT-Windows-1.9.zip** from [Releases](https://github.com/smouky577/temporal-fft/releases). Click the zip file name. The whole archive downloads.
+Another way, if you have Python: download **Temporal-FFT-Windows-2.0.zip** from [Releases](https://github.com/smouky577/temporal-fft/releases). Click the zip file name. The whole archive downloads.
 
 Do not open `temporal_app.py` or `temporal.py` on the site and do not paste them into a new file. That only shows the text.
 
