@@ -16,7 +16,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageTk
 
-from temporal import SPECTRUM_FPS, Stopped, _progress_line, clip_needs_chunks, filter_clip, fit_size, load_frames, render_clip, write_video
+from temporal import SPECTRUM_FPS, Stopped, add_audio, _progress_line, clip_needs_chunks, filter_clip, fit_size, load_frames, render_clip, write_video
 
 BG = "#10120f"
 RAISED = "#242824"
@@ -82,6 +82,8 @@ UI = {
         "done": "Готово: {name}  ·  {note}",
         "spectrum_note": "спектър",
         "silent_note": "без звук",
+        "audio_note": "със звук",
+        "adding_audio": "Добавя звука…",
         "error": "Грешка",
         "stopped": "Спряно.",
     },
@@ -128,6 +130,8 @@ UI = {
         "done": "Done: {name}  ·  {note}",
         "spectrum_note": "spectrum",
         "silent_note": "no audio",
+        "audio_note": "with audio",
+        "adding_audio": "Adding the audio…",
         "error": "Error",
         "stopped": "Stopped.",
     },
@@ -401,6 +405,11 @@ class TemporalApp:
         self.high_row, self.high_caption, self.high_value = self._slider_row("high", self.high_var, 0.2, 16, 0.1)
         self.gain_var = tk.DoubleVar(value=3.0)
         self.gain_row, self.gain_caption, self.gain_value = self._slider_row("gain", self.gain_var, 0.5, 8, 0.1)
+        # Slow on gray has its own gain: its changes are weak, so it goes up to 20x.
+        self.slow_gain_var = tk.DoubleVar(value=5.0)
+        self.slow_gain_row, self.slow_gain_caption, self.slow_gain_value = self._slider_row(
+            "gain", self.slow_gain_var, 1, 20, 1
+        )
         self.width_var = tk.IntVar(value=480)
         self.width_row, self.width_caption, self.width_value = self._slider_row("width", self.width_var, 320, 1920, 16)
         self.seconds_var = tk.IntVar(value=10)
@@ -410,6 +419,7 @@ class TemporalApp:
             self.low_row,
             self.high_row,
             self.gain_row,
+            self.slow_gain_row,
             self.width_row,
             self.seconds_row,
         )
@@ -525,6 +535,7 @@ class TemporalApp:
         self.low_caption.configure(text=self.t("low"))
         self.high_caption.configure(text=self.t("high"))
         self.gain_caption.configure(text=self.t("gain"))
+        self.slow_gain_caption.configure(text=self.t("gain"))
         self.width_caption.configure(text=self.t("width"))
         self.seconds_caption.configure(text=self.t("length"))
         self._paint_size()
@@ -597,7 +608,7 @@ class TemporalApp:
         self.gray.set(not self.gray.get())
         if self.gray.get():
             self.colors.set(False)
-        self._paint_toggles()
+        self._apply_mode()
         self._draw()
 
     def _toggle_colors(self) -> None:
@@ -606,7 +617,7 @@ class TemporalApp:
         self.colors.set(not self.colors.get())
         if self.colors.get():
             self.gray.set(False)
-        self._paint_toggles()
+        self._apply_mode()
         self._draw()
 
     def _set_mode(self, key: str) -> None:
@@ -639,7 +650,7 @@ class TemporalApp:
                 button.configure(bg=RAISED, fg=TEXT, activebackground=RAISED, activeforeground=TEXT)
         shown = {
             "highpass": (self.cutoff_row, self.gain_row),
-            "lowpass": (self.cutoff_row,),
+            "lowpass": (self.cutoff_row,) if self.gray.get() or self.colors.get() else (self.cutoff_row, self.slow_gain_row),
             "bandpass": (self.low_row, self.high_row, self.gain_row),
             "spectrum": (self.low_row, self.high_row, self.gain_row),
             "size": (self.width_row, self.seconds_row),
@@ -661,6 +672,7 @@ class TemporalApp:
         self.low_value.configure(text=f"{low:.1f} Hz")
         self.high_value.configure(text=f"{high:.1f} Hz")
         self.gain_value.configure(text=f"{self.gain_var.get():.1f}×")
+        self.slow_gain_value.configure(text=f"{self.slow_gain_var.get():.0f}×")
         self.width_value.configure(text=self._size_text())
         if self.full_clip.get():
             self.seconds_value.configure(text=self.t("whole_clip"))
@@ -886,7 +898,7 @@ class TemporalApp:
         cutoff = float(self.cutoff_var.get())
         low = min(float(self.low_var.get()), float(self.high_var.get()))
         high = max(float(self.low_var.get()), float(self.high_var.get()))
-        gain = float(self.gain_var.get())
+        gain = float(self.slow_gain_var.get() if self.mode_var.get() == "lowpass" else self.gain_var.get())
         max_width = None if self.full_size.get() else int(self.width_var.get())
         max_seconds = None if self.full_clip.get() else float(self.seconds_var.get())
         gray = bool(self.gray.get())
@@ -955,12 +967,19 @@ class TemporalApp:
                 write_video(dest, saved, clip_fps, writing, lambda: self.cancel_flag, self.lang)
                 self.frames = result
                 written = int(result.shape[0])
+            with_audio = False
+            if mode != "spectrum" and not self.cancel_flag:
+                note(self.t("adding_audio"))
+                with_audio = add_audio(src, dest, written / float(clip_fps))
             self.view_path = dest
             self.source_count = written
             self.play_fps = float(clip_fps)
             self._show_result = True
             name = os.path.basename(dest)
-            note_text = self.t("spectrum_note") if mode == "spectrum" else self.t("silent_note")
+            if mode == "spectrum":
+                note_text = self.t("spectrum_note")
+            else:
+                note_text = self.t("audio_note") if with_audio else self.t("silent_note")
             done_text = self.t("done").format(name=name, note=note_text)
             self.root.after(0, lambda done_text=done_text: self._finish(done_text))
         except Stopped:
@@ -1039,6 +1058,16 @@ def main() -> None:
         app.root.update()
         assert app.low_row.grid_info() and app.gain_row.grid_info()
         assert not app.width_row.grid_info()
+        # Slow: its own 1-20x gain on gray, none with a picture.
+        app._set_mode("lowpass")
+        app.root.update()
+        assert app.slow_gain_row.grid_info() and not app.gain_row.grid_info()
+        app._toggle_gray()
+        app.root.update()
+        assert not app.slow_gain_row.grid_info()
+        app._toggle_gray()
+        app._set_mode("spectrum")
+        app.root.update()
         app._show_size()
         app.root.update()
         assert app.mode_var.get() == "spectrum"

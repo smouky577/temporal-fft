@@ -141,6 +141,7 @@ struct Scratch {
     double* time = nullptr;
     float* ch[3] = {nullptr, nullptr, nullptr};
     float* series = nullptr;
+    float* flat = nullptr;
     int* hist = nullptr;
 
     bool alloc(const Plan& plan, bool with_hist) {
@@ -152,9 +153,10 @@ struct Scratch {
         im_b = (double*)std::calloc(plan.bins, sizeof(double));
         time = (double*)std::calloc(plan.n, sizeof(double));
         series = (float*)std::calloc(plan.n, sizeof(float));
+        flat = (float*)std::calloc(plan.n, sizeof(float));
         for (int c = 0; c < 3; c++) ch[c] = (float*)std::calloc(plan.n, sizeof(float));
         if (with_hist) hist = (int*)std::calloc(4096, sizeof(int));
-        return a_re && a_im && full_re && full_im && re_b && im_b && time && series && ch[0] && ch[1] && ch[2] &&
+        return a_re && a_im && full_re && full_im && re_b && im_b && time && series && flat && ch[0] && ch[1] && ch[2] &&
                (!with_hist || hist);
     }
 
@@ -167,6 +169,7 @@ struct Scratch {
         std::free(im_b);
         std::free(time);
         std::free(series);
+        std::free(flat);
         for (float*& p : ch) {
             std::free(p);
             p = nullptr;
@@ -174,6 +177,7 @@ struct Scratch {
         std::free(hist);
         a_re = a_im = full_re = full_im = re_b = im_b = time = nullptr;
         series = nullptr;
+        flat = nullptr;
         hist = nullptr;
     }
 
@@ -256,6 +260,42 @@ void irfft(const Plan& plan, Scratch& s, const double* re_b, const double* im_b,
     for (int t = 0; t < n; t++) time[t] = s.full_re[t] * inv;
 }
 
+// Size of the jump where the clip wraps around, for one pixel and color.
+// The FFT treats the clip as a loop: when a pixel ends brighter than it starts, the jump
+// from the last frame back to the first is smeared over both ends, and the first and last
+// frames show a ghost of each other. filter_series takes away a line with this rise first.
+// It costs one pass, unlike mirroring the clip (twice the time).
+// The jump is measured where the loop closes: a short straight fit (about 1/6 s, at least
+// 3 frames) at each end, carried half a frame past the edge. A plain mean of the ends was
+// tried and failed: over half a period of a vibration it invents a tilt that is not there.
+// Same rule as _edge_line in temporal.py.
+double edge_rise(const float* x, int n, double fps) {
+    int edge = (int)std::lround(fps / 6.0);
+    if (edge > n / 4) edge = n / 4;
+    if (edge < 3) edge = 3;
+    if (edge > n) edge = n;
+    double mid = (edge - 1) / 2.0;
+    double sxx = 0.0, head_sum = 0.0, head_tx = 0.0, tail_sum = 0.0, tail_tx = 0.0;
+    for (int i = 0; i < edge; i++) {
+        double t = i - mid;
+        sxx += t * t;
+        head_sum += x[i];
+        head_tx += t * x[i];
+        tail_sum += x[n - edge + i];
+        tail_tx += t * x[n - edge + i];
+    }
+    if (sxx <= 0.0) return 0.0;
+    double reach = (edge + 1) / 2.0;
+    double start = head_sum / edge - reach * head_tx / sxx;
+    double end = tail_sum / edge + reach * tail_tx / sxx;
+    return end - start;
+}
+
+// Weight of frame t in the edge line. Zero mean, so the average color stays as it was.
+inline double edge_weight(int t, int n) {
+    return (t + 0.5) / n - 0.5;
+}
+
 void filter_series(
     const Plan& plan,
     Scratch& s,
@@ -269,7 +309,9 @@ void filter_series(
     float* dest,
     int look
 ) {
-    rfft(plan, s, x, s.re_b, s.im_b);
+    const double rise = edge_rise(x, plan.n, fps);
+    for (int t = 0; t < plan.n; t++) s.flat[t] = (float)(x[t] - rise * edge_weight(t, plan.n));
+    rfft(plan, s, s.flat, s.re_b, s.im_b);
     if (mode == 3) {
         for (int k = 0; k < plan.bins; k++) {
             double mag = std::log1p(std::hypot(s.re_b[k], s.im_b[k]));
@@ -288,11 +330,23 @@ void filter_series(
             s.im_b[k] = 0.0;
         }
     }
+    // Slow on gray: only how the picture moves away from its average, so the still background
+    // turns gray and weak slow changes (sway, sagging, breathing) can be amplified up to 20x.
+    const bool slow_gray = mode == 1 && look == 0;
+    if (slow_gray) {
+        s.re_b[0] = 0.0;
+        s.im_b[0] = 0.0;
+    }
     if ((plan.n % 2) == 0) s.im_b[plan.n / 2] = 0.0;
     irfft(plan, s, s.re_b, s.im_b, s.time);
     for (int t = 0; t < plan.n; t++) {
         double v = s.time[t];
-        if (mode != 1) v = (look == 0 ? 128.0 : x[t]) + gain * v;
+        // The line is the slowest change of all, so Slow gets it back. Fast and Band drop it;
+        // with a visible picture they add the original frame, line included.
+        if (mode == 1) {
+            v += rise * edge_weight(t, plan.n);
+            if (slow_gray) v = 128.0 + gain * v;
+        } else v = (look == 0 ? 128.0 : x[t]) + gain * v;
         if (v < 0.0) v = 0.0;
         if (v > 255.0) v = 255.0;
         dest[t] = (float)v;
@@ -363,8 +417,34 @@ int check_highpass() {
     filter_series(plan, scratch, x.data(), 0, (double)n, 1.5, 0.0, 0.0, 2.0, scratch.ch[1], 0);
     for (int t = 0; t < n; t++) {
         double wave = std::sin(2.0 * kPi * 2.0 * t / n);
-        if (std::abs(scratch.ch[0][t] - (40.0 + 9.0 * wave)) > 1e-3) return 1000;
-        if (std::abs(scratch.ch[1][t] - (128.0 + 6.0 * wave)) > 1e-3) return 1001;
+        // Not exact any more: the edge line reads the end of a clean sine as a small jump.
+        if (std::abs(scratch.ch[0][t] - (40.0 + 9.0 * wave)) > 1.5) return 1000;
+        if (std::abs(scratch.ch[1][t] - (128.0 + 6.0 * wave)) > 1.5) return 1001;
+    }
+    return 0;
+}
+
+// A pixel that brightens steadily for 10 seconds: the ends must not bleed into each other.
+// Without the edge line Slow was 70 levels off at the first and last frames.
+int check_edges() {
+    const int n = 300;
+    Plan plan;
+    if (!plan.init(n)) return 1100;
+    Scratch scratch;
+    if (!scratch.alloc(plan, false)) return 1100;
+    std::vector<float> x(n);
+    for (int t = 0; t < n; t++) x[t] = (float)(40.0 + 160.0 * t / (n - 1));
+    filter_series(plan, scratch, x.data(), 1, 30.0, 2.0, 0.0, 0.0, 1.0, scratch.ch[0], 1);
+    filter_series(plan, scratch, x.data(), 0, 30.0, 2.0, 0.0, 0.0, 3.0, scratch.ch[1], 0);
+    // Slow on gray, gain 4: the ramp minus its average, times 4, around 128.
+    filter_series(plan, scratch, x.data(), 1, 30.0, 2.0, 0.0, 0.0, 4.0, scratch.ch[2], 0);
+    for (int t = 0; t < n; t++) {
+        double gray = 128.0 + 4.0 * (x[t] - 120.0);
+        if (gray < 0.0) gray = 0.0;
+        if (gray > 255.0) gray = 255.0;
+        if (std::abs(scratch.ch[2][t] - gray) > 2.0) return 1103;
+        if (std::abs(scratch.ch[0][t] - x[t]) > 1.0) return 1101;
+        if (std::abs(scratch.ch[1][t] - 128.0) > 1.0) return 1102;
     }
     return 0;
 }
@@ -377,7 +457,9 @@ int temporal_self_test() {
         int code = check_length(n);
         if (code != 0) return code;
     }
-    return check_highpass();
+    int code = check_highpass();
+    if (code != 0) return code;
+    return check_edges();
 }
 
 namespace {
@@ -414,6 +496,8 @@ struct Job {
     double high = 3;
     double gain = 3;
     int look = 0;
+    // Slow on gray: mean of each frame and color over the whole picture (n * 3), else null.
+    const float* frame_mean = nullptr;
     float floor = 0;
     float ref = 1;
     std::vector<int> bins;
@@ -441,6 +525,9 @@ void color_row(Job& job, int y, Scratch& scratch) {
     for (int x = 0; x < clip.w; x++) {
         for (int c = 0; c < 3; c++) {
             load_series(clip, c, y, x, plan.n, scratch.series);
+            if (job.frame_mean) {
+                for (int t = 0; t < plan.n; t++) scratch.series[t] -= job.frame_mean[(size_t)t * 3 + c];
+            }
             filter_series(plan, scratch, scratch.series, job.mode, job.fps, job.cutoff, job.low, job.high, job.gain, scratch.ch[c], job.look);
         }
         for (int t = 0; t < plan.n; t++) {
@@ -778,6 +865,28 @@ int filter_files(
             if (!write_band(y0, r)) return -6;
         }
     } else {
+        // Slow on gray amplifies up to 20x, and then the camera's own brightness and white
+        // balance changes tint the whole picture. They change every pixel alike, so the mean
+        // of each frame (per color) is taken away first; what moves in one part stays.
+        // One extra straight read of the file. Same as frame_mean in temporal.py.
+        std::vector<float> means;
+        if (mode == 1 && look == 0) {
+            means.assign((size_t)n * 3, 0.f);
+            std::vector<uint8_t> frame((size_t)src_frame);
+            if (!seek_to(files.src, 0)) return -6;
+            const double pixels = (double)w * h;
+            for (int t = 0; t < n; t++) {
+                if (std::fread(frame.data(), 1, frame.size(), files.src) != frame.size()) return -6;
+                double sum[3] = {0.0, 0.0, 0.0};
+                for (size_t i = 0; i < frame.size(); i += 3) {
+                    sum[0] += frame[i];
+                    sum[1] += frame[i + 1];
+                    sum[2] += frame[i + 2];
+                }
+                for (int c = 0; c < 3; c++) means[(size_t)t * 3 + c] = (float)(sum[c] / pixels);
+            }
+            job.frame_mean = means.data();
+        }
         for (int y0 = 0; y0 < h; y0 += rows) {
             int r = std::min(rows, h - y0);
             clip.h = r;
@@ -900,6 +1009,57 @@ int band_test() {
             std::vector<uint8_t> parts;
             if (!read_all(cut, parts) || parts != whole) return 2040 + mode;
         }
+    }
+    // Slow on gray uses the mean of whole frames: bands must still give the same frames.
+    {
+        int a = filter_files(src, one, w, h, n, 30.f, 1, 2.f, 0.5f, 6.f, 5.f, 0, 0, h, nullptr);
+        if (a <= 0) return 2060;
+        std::vector<uint8_t> whole;
+        if (!read_all(one, whole)) return 2061;
+        for (int rows : {1, 3}) {
+            if (filter_files(src, cut, w, h, n, 30.f, 1, 2.f, 0.5f, 6.f, 5.f, 0, 0, rows, nullptr) != a) return 2062;
+            std::vector<uint8_t> parts;
+            if (!read_all(cut, parts) || parts != whole) return 2063;
+        }
+    }
+    // Slow on gray: the whole picture slowly brightening and turning red (what the camera
+    // does by itself) must stay gray; a patch that slowly changes on its own must show.
+    {
+        const char* drift_src = "fft_drift_src.bin";
+        std::FILE* drift = std::fopen(drift_src, "wb");
+        if (!drift) return 2070;
+        for (int t = 0; t < n; t++) {
+            double slow = std::sin(2.0 * kPi * 0.4 * t / 30.0);
+            for (int y = 0; y < h; y++) {
+                for (int x = 0; x < w; x++) {
+                    bool patch = x < 2 && y < 2;
+                    double base = 100.0 + 10.0 * slow + (patch ? 10.0 * slow : 0.0);
+                    std::fputc((int)std::lround(base + 6.0 * slow), drift);
+                    std::fputc((int)std::lround(base), drift);
+                    std::fputc((int)std::lround(base), drift);
+                }
+            }
+        }
+        std::fclose(drift);
+        int a = filter_files(drift_src, one, w, h, n, 30.f, 1, 2.f, 0.5f, 6.f, 3.f, 0, 0, 0, nullptr);
+        std::remove(drift_src);
+        if (a != n) return 2071;
+        std::vector<uint8_t> out;
+        if (!read_all(one, out)) return 2072;
+        double far = 0.0, near = 0.0;
+        for (int t = 0; t < n; t++) {
+            for (int y = 0; y < h; y++) {
+                for (int x = 0; x < w; x++) {
+                    const uint8_t* px = out.data() + (((size_t)t * h + y) * w + x) * 4;
+                    double dev = 0.0;
+                    for (int c = 0; c < 3; c++) dev = std::max(dev, std::abs((double)px[c] - 128.0));
+                    if (x < 2 && y < 2) near = std::max(near, dev);
+                    else if (x > 3) far = std::max(far, dev);
+                }
+            }
+        }
+        if (far > 8.0) return 2073;
+        if (near < 15.0) return 2074;
     }
     // Default gain 3 must leave a picture: black below the median, not a white screen.
     int spec = filter_files(src, one, w, h, n, 30.f, 3, 2.f, 0.5f, 6.f, 3.f, 0, 0, 0, nullptr);

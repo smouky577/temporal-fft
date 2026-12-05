@@ -5,6 +5,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
+import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
@@ -60,7 +61,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.locks.ReentrantLock
@@ -110,6 +113,10 @@ class FftSession(private val context: android.content.Context) {
     var height = 0
     var outFrames = 0
     var fps = 30f
+    // Where the preview takes its sound from: the original clip, from audioStartUs on.
+    // Null for Spectrum, whose frames are frequencies and not moments in time.
+    @Volatile var audioUri: Uri? = null
+    @Volatile var audioStartUs = 0L
 
     fun start(
         uri: Uri,
@@ -119,6 +126,7 @@ class FftSession(private val context: android.content.Context) {
         high: Float,
         gain: Float,
         look: Int,
+        seconds: Float,
         onProgress: (Float, Float) -> Unit,
         onReady: (Int, Int, Int) -> Unit,
         onDone: (String) -> Unit,
@@ -137,9 +145,17 @@ class FftSession(private val context: android.content.Context) {
                 val check = NativeFilter.selfTest()
                 if (check != 0) error(tr("Проверката на сметката не мина ($check).", "The check failed ($check)."))
                 dropPreview(true)
+                audioUri = null
                 decoder = VideoDecoder(context, uri)
                 val metaFps = decoder.fps
-                val tenUs = (MAX_SECONDS * 1_000_000f).toLong()
+                // Slow keeps at most 30 frames a second: its cutoff is at most 12 Hz, and half
+                // the frames of a 60 fps clip need half the room and half the time.
+                val keepEveryUs = if (mode == 1 && metaFps > 55f) (1_000_000f / SLOW_FPS).toLong() else 0L
+                val readFps = if (keepEveryUs > 0) SLOW_FPS else metaFps
+                var limitSec = seconds.coerceIn(1f, LONG_SECONDS)
+                var shortened = false
+                var tenUs = (limitSec * 1_000_000f).toLong()
+                var nextKeepUs = 0L
                 var streak = 0
                 var frameW = 0
                 var frameH = 0
@@ -149,7 +165,7 @@ class FftSession(private val context: android.content.Context) {
                 fun coveredSec(): Float {
                     val span = lastUs - firstUs
                     val seconds = if (readCount > 1 && span > 0) span / 1_000_000f else readCount / metaFps
-                    return seconds.coerceIn(0f, MAX_SECONDS)
+                    return seconds.coerceIn(0f, limitSec)
                 }
                 fun nextPiece(): Decoded {
                     while (!cancel) {
@@ -170,12 +186,29 @@ class FftSession(private val context: android.content.Context) {
                     if (firstUs == Long.MIN_VALUE) firstUs = item.timeUs
                     val elapsed = item.timeUs - firstUs
                     if (readCount > 0 && elapsed >= tenUs) return false
-                    if (readCount > 0 && elapsed <= 0 && readCount >= (metaFps * MAX_SECONDS).roundToInt().coerceAtLeast(4)) return false
+                    if (readCount > 0 && elapsed <= 0 && readCount >= (readFps * limitSec).roundToInt().coerceAtLeast(4)) return false
+                    if (keepEveryUs > 0 && readCount > 0) {
+                        if (elapsed < nextKeepUs - keepEveryUs / 4) return true
+                    }
+                    nextKeepUs += keepEveryUs
                     var frame = scaleMaxWidth(rotateArgb(item.raw, decoder!!.rotation), MAX_WIDTH)
                     if (frameW == 0) {
                         frameW = frame.width
                         frameH = frame.height
                         if (sourceFile.exists()) sourceFile.delete()
+                        // The source (3 bytes a pixel) and the result (4 bytes) both live in cache.
+                        // Check before reading: running out of room half way loses the whole wait.
+                        val perSecond = frameW.toLong() * frameH * 7L * readFps.coerceAtLeast(1f).toLong()
+                        val room = context.cacheDir.usableSpace - SPARE_BYTES
+                        val fits = if (perSecond > 0) room.toFloat() / perSecond else 0f
+                        if (fits < 3f) {
+                            error(tr("Няма място в паметта на телефона.", "Not enough storage on the phone."))
+                        }
+                        if (fits < limitSec) {
+                            limitSec = kotlin.math.floor(fits)
+                            tenUs = (limitSec * 1_000_000f).toLong()
+                            shortened = true
+                        }
                         sink = RgbSink(sourceFile, frameW, frameH)
                     } else if (frame.width != frameW || frame.height != frameH) {
                         frame = fitFrame(frame, frameW, frameH)
@@ -183,11 +216,11 @@ class FftSession(private val context: android.content.Context) {
                     sink!!.append(frame.pixels)
                     readCount++
                     lastUs = item.timeUs
-                    val fraction = if (elapsed > 0) 0.55f * elapsed / tenUs else 0.55f * readCount / (metaFps * MAX_SECONDS)
+                    val fraction = if (elapsed > 0) 0.55f * elapsed / tenUs else 0.55f * readCount / (readFps * limitSec)
                     main.post { onProgress(fraction.coerceIn(0f, 0.55f), coveredSec()) }
                     return true
                 }
-                // Read the first 10 seconds to a file. The filter then sees all of them at once.
+                // Read the first seconds to a file. The filter then sees all of them at once.
                 reading@ while (!cancel) {
                     when (val item = nextPiece()) {
                         is Decoded.Frame -> if (!takeFrame(item)) break@reading
@@ -258,6 +291,8 @@ class FftSession(private val context: android.content.Context) {
                     height = frameH
                     outFrames = saved.count
                     fps = outFps
+                    audioUri = if (mode == 3) null else uri
+                    audioStartUs = firstUs.coerceAtLeast(0L)
                     store = saved
                     preview = null
                     ready = true
@@ -270,7 +305,12 @@ class FftSession(private val context: android.content.Context) {
                 val shown = saved.count
                 main.post { onReady(shown, frameW, frameH) }
                 val pixels = IntArray(frameW * frameH)
-                val writer = Mp4Encoder(context, frameW, frameH, outFps)
+                // Spectrum frames are not moments in time, so only the other modes get the sound.
+                val writer = if (mode == 3) {
+                    Mp4Encoder(context, frameW, frameH, outFps)
+                } else {
+                    Mp4Encoder(context, frameW, frameH, outFps, uri, firstUs.coerceAtLeast(0L))
+                }
                 encoder = writer
                 writer.start()
                 for (index in 0 until shown) {
@@ -290,8 +330,8 @@ class FftSession(private val context: android.content.Context) {
                     main.post {
                         onDone(
                             tr(
-                                "Готово · ${"%.1f".format(seconds)} сек · Movies/Temporal FFT · без звук",
-                                "Done · ${"%.1f".format(seconds)} sec · Movies/Temporal FFT · no audio",
+                                "Готово · ${"%.1f".format(seconds)} сек" + if (shortened) " · място само за толкова" else "",
+                                "Done · ${"%.1f".format(seconds)} sec" + if (shortened) " · room for no more" else "",
                             ),
                         )
                     }
@@ -378,6 +418,10 @@ private fun FftScreen(onBusy: (Boolean) -> Unit) {
     var low by remember { mutableFloatStateOf(0.5f) }
     var high by remember { mutableFloatStateOf(3f) }
     var gain by remember { mutableFloatStateOf(3f) }
+    var slowSeconds by remember { mutableFloatStateOf(MAX_SECONDS) }
+    // Slow on gray has its own gain: the changes it shows are weak, so it goes up to 20x,
+    // while Fast and Band stay at 0.5-8x where more only turns noise into snow.
+    var slowGain by remember { mutableFloatStateOf(5f) }
     var look by remember { mutableIntStateOf(0) }
     var busy by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("") }
@@ -398,7 +442,9 @@ private fun FftScreen(onBusy: (Boolean) -> Unit) {
         if (uri != null) {
             source = uri
             sourceName = uri.lastPathSegment ?: tr("Клип", "Clip")
-            status = tr("Клипът е избран.", "Clip selected.")
+            status = ""
+            frames = 0
+            preview = null
         }
     }
 
@@ -408,12 +454,42 @@ private fun FftScreen(onBusy: (Boolean) -> Unit) {
         // and one second of the clip still lasts one second.
         val rate = clipFps.coerceAtLeast(1f)
         val startFrame = if (frameIndex >= frames - 1) 0 else frameIndex
-        val startNanos = System.nanoTime()
-        while (playing) {
-            delay(16L)
-            val elapsed = (System.nanoTime() - startNanos) / 1_000_000_000.0
-            val target = ((startFrame + (elapsed * rate).toLong()) % frames).toInt()
-            if (target != frameIndex) showFrame(target)
+        // The preview draws frames itself, so the sound comes from a separate player on the
+        // original clip. It is started at the same frame and jumps back with the picture.
+        val soundUri = session.audioUri
+        val sound = if (soundUri == null) null else withContext(Dispatchers.IO) { openSound(context, soundUri) }
+        val offsetMs = session.audioStartUs / 1000L
+        fun soundAt(frame: Int) {
+            val player = sound ?: return
+            try {
+                player.seekTo(offsetMs + (frame * 1000.0 / rate).toLong(), MediaPlayer.SEEK_CLOSEST)
+                if (!player.isPlaying) player.start()
+            } catch (_: Exception) {
+            }
+        }
+        try {
+            var baseFrame = startFrame
+            var startNanos = System.nanoTime()
+            soundAt(baseFrame)
+            while (playing) {
+                delay(16L)
+                val elapsed = (System.nanoTime() - startNanos) / 1_000_000_000.0
+                var target = baseFrame + (elapsed * rate).toLong()
+                if (target >= frames) {
+                    // Back to the start: the sound jumps back with the picture.
+                    baseFrame = 0
+                    startNanos = System.nanoTime()
+                    target = 0
+                    soundAt(0)
+                }
+                if (target.toInt() != frameIndex) showFrame(target.toInt())
+            }
+        } finally {
+            try {
+                sound?.stop()
+            } catch (_: Exception) {
+            }
+            sound?.release()
         }
     }
 
@@ -468,11 +544,7 @@ private fun FftScreen(onBusy: (Boolean) -> Unit) {
                     contentScale = ContentScale.Fit,
                 )
             } else {
-                Text(
-                    tr("Отвори клип\nРезултатът остава тук", "Open a clip\nThe result stays here"),
-                    color = Muted,
-                    textAlign = TextAlign.Center,
-                )
+                IntroText()
             }
         }
         if (frames > 0) {
@@ -520,7 +592,7 @@ private fun FftScreen(onBusy: (Boolean) -> Unit) {
                     playing = false
                     preview = null
                     status = tr("Чете клипа…", "Reading the clip…")
-                    session.start(uri, mode, cutoff, low, high, gain, look, { fraction, seconds ->
+                    session.start(uri, mode, cutoff, low, high, if (mode == 1) slowGain.roundToInt().toFloat() else gain, look, clipSeconds(mode, slowSeconds, low), { fraction, seconds ->
                         status = tr(
                             "Обработка ${(fraction * 100).roundToInt()}% · ${"%.1f".format(seconds)} сек",
                             "Processing ${(fraction * 100).roundToInt()}% · ${"%.1f".format(seconds)} sec",
@@ -592,10 +664,29 @@ private fun FftScreen(onBusy: (Boolean) -> Unit) {
                 }
                 if (mode != 1) {
                     CompactSlider(tr("Усилване", "Gain"), gain, 0.5f..8f, "${"%.1f".format(gain)}×") { gain = it }
+                } else if (look == 0) {
+                    // Gray: Gain takes the place of Time, so there are still two rows. The time
+                    // set before stays and is shown in the line at the bottom.
+                    CompactSlider(tr("Усилване", "Gain"), slowGain, 1f..SLOW_GAIN_MAX, "${"%.0f".format(slowGain)}×") {
+                        slowGain = it
+                    }
+                } else {
+                    val shown = clipSeconds(1, slowSeconds, low).roundToInt()
+                    CompactSlider(tr("Време", "Time"), slowSeconds, 5f..LONG_SECONDS, tr("$shown сек", "$shown sec")) {
+                        slowSeconds = it
+                    }
                 }
             }
             val shownStatus = status.ifEmpty {
-                tr("До 480 px и 10 секунди. Звукът не се пренася.", "Up to 480 px and 10 seconds. Audio is not copied.")
+                val limit = clipSeconds(mode, slowSeconds, low).roundToInt()
+                when (mode) {
+                    2 -> tr(
+                        "480 px · $limit сек (5 цикъла на долната граница)",
+                        "480 px · $limit sec (5 cycles of the lower limit)",
+                    )
+                    3 -> tr("480 px · $limit сек · спектърът е без звук", "480 px · $limit sec · spectrum has no sound")
+                    else -> tr("480 px · $limit сек", "480 px · $limit sec")
+                }
             }
             val shownName = sourceName.ifEmpty { tr("Няма избран клип", "No clip selected") }
             Text(if (source == null) shownStatus else "$shownName    $shownStatus", color = Muted, fontSize = 12.sp)
@@ -603,6 +694,85 @@ private fun FftScreen(onBusy: (Boolean) -> Unit) {
         if (about) {
             AboutDialog { about = false }
         }
+    }
+}
+
+/** What the app does, on the black screen before the first result. */
+@Composable
+private fun IntroText() {
+    val lines = listOf(
+        tr("Бързи", "Fast") to tr(
+            "усилва това, което се мени по-бързо от Границата: трептене, вибрации.",
+            "amplifies what changes faster than the Cutoff: flicker, vibration.",
+        ),
+        tr("Бавни", "Slow") to tr(
+            "оставя само бавните промени, бързото се размазва. В сиво показва само това, което бавно се мести, усилено до 20×. Време до 30 сек.",
+            "keeps only the slow changes, quick ones blur away. On gray it shows only what slowly moves, up to 20× stronger. Time up to 30 sec.",
+        ),
+        tr("Лента", "Band") to tr(
+            "усилва само честотите между двете граници. Ниската граница иска по-дълъг клип: 0,2 Hz ≈ 25 сек.",
+            "amplifies only the speeds between the two limits. A low limit needs a longer clip: 0.2 Hz ≈ 25 sec.",
+        ),
+        tr("Спектър", "Spectrum") to tr(
+            "всеки кадър е една честота. Светлото е силно движение с тази честота.",
+            "every frame is one speed. Bright means strong motion at that speed.",
+        ),
+    )
+    Column(
+        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically),
+    ) {
+        Text(
+            tr(
+                "Всеки пиксел се следи във времето: колко бързо се мени цветът му.",
+                "Every pixel is followed through time: how fast its color changes.",
+            ),
+            color = Color.White,
+            fontSize = 13.sp,
+            lineHeight = 18.sp,
+        )
+        lines.forEach { (name, text) ->
+            Text(
+                androidx.compose.ui.text.buildAnnotatedString {
+                    pushStyle(androidx.compose.ui.text.SpanStyle(color = Accent, fontWeight = FontWeight.Bold))
+                    append(name)
+                    pop()
+                    append(" – ")
+                    append(text)
+                },
+                color = Muted,
+                fontSize = 13.sp,
+                lineHeight = 18.sp,
+            )
+        }
+        Text(
+            tr(
+                "1 Hz е веднъж в секунда. Най-бързото, което се вижда, е половината от fps: 15 Hz при 30 fps.",
+                "1 Hz is once a second. The fastest you can see is half the fps: 15 Hz at 30 fps.",
+            ),
+            color = Muted,
+            fontSize = 12.sp,
+            lineHeight = 16.sp,
+        )
+        Text(
+            tr("Отвори клип, избери режим и натисни Обработи.", "Open a clip, pick a mode and press Process."),
+            color = Color.White,
+            fontSize = 13.sp,
+            lineHeight = 18.sp,
+        )
+    }
+}
+
+/** A player for the sound only: no picture is attached, the preview draws the frames itself. */
+private fun openSound(context: Context, uri: Uri): MediaPlayer? {
+    val player = MediaPlayer()
+    return try {
+        player.setDataSource(context, uri)
+        player.prepare()
+        player
+    } catch (_: Exception) {
+        player.release()
+        null
     }
 }
 

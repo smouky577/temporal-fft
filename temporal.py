@@ -10,6 +10,8 @@ from __future__ import annotations
 import gc
 import os
 import shutil
+import subprocess
+import sys
 import tempfile
 import ctypes
 
@@ -183,6 +185,44 @@ def _fit_width(frame: np.ndarray, max_width: int | None) -> np.ndarray:
     return frame
 
 
+def _frame_mean(video) -> np.ndarray:
+    """Mean of every frame and color over the whole picture, shape (count, channels)."""
+    count = video.shape[0]
+    out = np.zeros((count, video.shape[-1]), dtype=np.float64)
+    step = 64
+    for start in range(0, count, step):
+        out[start:start + step] = np.asarray(video[start:start + step], dtype=np.float64).mean(axis=(1, 2))
+    return out
+
+
+def _edge_line(video: np.ndarray, fps: float):
+    """Straight line per pixel that takes away the jump where the clip wraps around.
+
+    The FFT treats the clip as a loop: when a pixel ends brighter than it starts, the jump
+    from the last frame back to the first is smeared over both ends, and the first and last
+    frames show a ghost of each other. Taking this line away first makes the ends meet. It
+    costs one pass and no extra FFT, unlike mirroring the clip (twice the time).
+
+    The jump is measured where the loop closes: a short straight fit (about 1/6 s, at least
+    3 frames) at each end, carried half a frame past the edge. A plain mean of the ends
+    was tried and failed: over half a period of a vibration it invents a tilt that is not
+    there. The line has zero mean, so the average color (DC) stays as it was.
+    Returns (rise, weights): line = rise * weights.
+    """
+    count = video.shape[0]
+    edge = int(max(3, min(count // 4, round(float(fps) / 6.0))))
+    t = np.arange(edge, dtype=np.float64) - (edge - 1) / 2.0
+    slope_w = (t / float(np.sum(t * t))).reshape((edge,) + (1,) * (video.ndim - 1))
+    head = np.asarray(video[:edge], dtype=np.float64)
+    tail = np.asarray(video[-edge:], dtype=np.float64)
+    reach = (edge + 1) / 2.0
+    start = head.mean(axis=0) - reach * np.sum(head * slope_w, axis=0)
+    end = tail.mean(axis=0) + reach * np.sum(tail * slope_w, axis=0)
+    rise = (end - start).astype(np.float32)
+    weights = ((np.arange(count, dtype=np.float64) + 0.5) / count - 0.5).astype(np.float32)
+    return rise, weights.reshape((count,) + (1,) * (video.ndim - 1))
+
+
 def filter_clip(
     video: np.ndarray,
     fps: float,
@@ -192,9 +232,25 @@ def filter_clip(
     high: float,
     gain: float,
     colors: bool = False,
+    frame_mean: np.ndarray | None = None,
 ) -> np.ndarray:
+    """frame_mean: for Slow on gray, the mean of each frame and color over the whole picture,
+    shape (count, channels). Given when video is only a strip of rows; worked out here otherwise.
+    """
     count = video.shape[0]
-    spectrum = np.fft.rfft(video, axis=0)
+    base = video.astype(np.float32)
+    if mode == "lowpass" and not colors:
+        # Slow on gray amplifies up to 20x, and then the camera's own brightness and white
+        # balance changes tint the whole picture. They change every pixel alike, so the mean
+        # of each frame (per color) is taken away first; what moves in one part stays.
+        # Same as frame_mean in fft.cpp.
+        if frame_mean is None:
+            frame_mean = _frame_mean(base)
+        base -= np.asarray(frame_mean, dtype=np.float32).reshape((count, 1, 1, -1))
+    rise, weights = _edge_line(base, fps)
+    flat = base - rise * weights
+    spectrum = np.fft.rfft(flat, axis=0)
+    del flat
     freqs = np.fft.rfftfreq(count, d=1.0 / fps)
     if mode == "spectrum":
         mag = np.log1p(np.abs(spectrum))
@@ -224,9 +280,18 @@ def filter_clip(
     else:
         mask = (freqs >= low) & (freqs <= high)
     spectrum *= mask[:, None, None, None]
+    slow_gray = mode == "lowpass" and not colors
+    if slow_gray:
+        # Slow on gray: only how the picture moves away from its average, so the still
+        # background turns gray and weak slow changes (sway, sagging, breathing) can be
+        # amplified up to 20x. Same as fft.cpp.
+        spectrum[0] = 0
     result = np.fft.irfft(spectrum, n=count, axis=0)
     if mode == "lowpass":
-        out = np.clip(result, 0, 255)
+        # The line is the slowest change of all, so it belongs to the slow picture.
+        # Fast and Band drop it anyway; with colors they add the original frame, line included.
+        slow = result + rise * weights
+        out = np.clip(128 + gain * slow if slow_gray else slow, 0, 255)
     elif colors:
         out = np.clip(video + gain * result, 0, 255)
     else:
@@ -364,6 +429,10 @@ def _spectrum_stored(src, dst, fps, low, high, gain, cancel, on_band, max_band) 
             _check_cancel(cancel)
             bottom = min(height, top + band)
             slab = np.array(src[:, top:bottom], dtype=np.float32, copy=True)
+            # Same edge line as filter_clip: without it the jump from the end back to the
+            # start shows up as false strength at the low frequencies.
+            rise, weights = _edge_line(slab, fps)
+            slab -= rise * weights
             spectrum = np.fft.rfft(slab, axis=0)
             part = np.log1p(np.abs(spectrum[keep])).astype(np.float32, copy=False)
             mag[:, top:bottom] = part
@@ -406,11 +475,13 @@ def _filter_stored(src, dst, fps, mode, cutoff, low, high, gain, colors, cancel,
         return
     count, height, width, channels = src.shape
     band = _band_size(count, height, width, channels, max_band)
+    # Whole frames, not the strip: every strip must take away the same mean.
+    means = _frame_mean(src) if mode == "lowpass" and not colors else None
     for top in range(0, height, band):
         _check_cancel(cancel)
         bottom = min(height, top + band)
         slab = np.array(src[:, top:bottom], dtype=np.float32, copy=True)
-        filtered = filter_clip(slab, fps, mode, cutoff, low, high, gain, colors)
+        filtered = filter_clip(slab, fps, mode, cutoff, low, high, gain, colors, means)
         dst[:, top:bottom] = filtered
         del slab, filtered
         if on_band is not None:
@@ -578,7 +649,78 @@ def write_video(path: str, frames: np.ndarray, fps: float, progress=None, cancel
         writer.release()
 
 
+def find_ffmpeg() -> str | None:
+    """ffmpeg next to this file, on PATH, or from the imageio-ffmpeg package."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    for name in ("ffmpeg.exe", "ffmpeg"):
+        local = os.path.join(here, name)
+        if os.path.isfile(local):
+            return local
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    try:
+        import imageio_ffmpeg
+
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
+
+def add_audio(source: str, dest: str, seconds: float) -> bool:
+    """Copy the sound of source into dest, cut to the same length.
+
+    Only for Fast, Slow and Band: they keep the frame count and fps, so the
+    sound still matches the picture. Returns False when there is no ffmpeg,
+    no sound in the clip, or ffmpeg fails; dest then stays silent.
+    """
+    exe = find_ffmpeg()
+    if exe is None or seconds <= 0 or not os.path.isfile(dest):
+        return False
+    root, ext = os.path.splitext(dest)
+    temp = root + ".with-audio" + ext
+    if ext.lower() == ".avi":
+        choices = (["-c:a", "libmp3lame", "-b:a", "192k"], ["-c:a", "pcm_s16le"])
+    else:
+        choices = (["-c:a", "copy"], ["-c:a", "aac", "-b:a", "160k"])
+    hidden = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+    try:
+        for audio in choices:
+            command = [
+                exe, "-v", "error", "-y",
+                "-i", dest, "-i", source,
+                "-map", "0:v:0", "-map", "1:a:0",
+                "-c:v", "copy", *audio,
+                "-t", f"{seconds:.3f}",
+                temp,
+            ]
+            try:
+                done = subprocess.run(command, capture_output=True, creationflags=hidden, timeout=600)
+            except (OSError, subprocess.SubprocessError):
+                return False
+            if done.returncode == 0 and os.path.isfile(temp) and os.path.getsize(temp) > 0:
+                os.replace(temp, dest)
+                return True
+        return False
+    finally:
+        try:
+            os.remove(temp)
+        except OSError:
+            pass
+
+
 def _self_test() -> None:
+    # A pixel that brightens steadily: the ends must not bleed into each other.
+    ramp = np.linspace(40, 200, 300, dtype=np.float32).reshape(300, 1, 1, 1) * np.ones((1, 2, 2, 3), np.float32)
+    slow = filter_clip(ramp, 30.0, "lowpass", 2.0, 0, 0, 1, colors=True).astype(np.float32)
+    assert np.abs(slow - ramp).max() <= 1.5, np.abs(slow - ramp).max()
+    # Slow on gray: one pixel's ramp minus its average, times the gain, around 128.
+    # (A ramp over the whole picture is a brightness change and turns gray: see below.)
+    slow_gray = filter_clip(ramp, 30.0, "lowpass", 2.0, 0, 0, 4, frame_mean=np.zeros((300, 3))).astype(np.float32)
+    assert np.abs(slow_gray - np.clip(128 + 4 * (ramp - 120), 0, 255)).max() <= 2.0
+    assert np.abs(filter_clip(ramp, 30.0, "lowpass", 2.0, 0, 0, 4).astype(np.float32) - 128).max() <= 1.0
+    fast = filter_clip(ramp, 30.0, "highpass", 2.0, 0, 0, 3).astype(np.float32)
+    assert np.abs(fast - 128).max() <= 1.5, np.abs(fast - 128).max()
     assert fit_size(1920, 1080, 480) == (480, 270)
     assert fit_size(1080, 1920, 480) == (480, 854)
     assert fit_size(641, 361, None) == (640, 360)
@@ -599,8 +741,20 @@ def _self_test() -> None:
     color_expect = 40 + 9 * np.sin(2 * np.pi * 2 * np.arange(count) / count)
     assert np.max(np.abs(colored - color_expect[:, None, None, None])) < 2
 
-    slow = filter_clip(video, fps, "lowpass", 0.5, 0, 0, 1)
+    slow = filter_clip(video, fps, "lowpass", 0.5, 0, 0, 1, colors=True)
     assert np.all(np.abs(slow.astype(np.int16) - 40) <= 1)
+    slow_gray = filter_clip(video, fps, "lowpass", 0.5, 0, 0, 3)
+    assert np.all(np.abs(slow_gray.astype(np.int16) - 128) <= 1)
+    # The whole picture slowly brightening and turning red (what the camera does by itself)
+    # stays gray; a patch that slowly changes on its own shows.
+    frames_n = 120
+    slow_wave = np.sin(2 * np.pi * 0.4 * np.arange(frames_n) / 30.0).astype(np.float32)
+    drift = np.full((frames_n, 6, 8, 3), 100, np.float32) + 10 * slow_wave[:, None, None, None]
+    drift[:, :, :, 2] += 6 * slow_wave[:, None, None]
+    drift[:, :2, :2] += 10 * slow_wave[:, None, None, None]
+    drift_out = filter_clip(drift, 30.0, "lowpass", 2.0, 0, 0, 3).astype(np.float32)
+    assert np.abs(drift_out[:, :, 4:] - 128).max() <= 8, np.abs(drift_out[:, :, 4:] - 128).max()
+    assert np.abs(drift_out[:, :2, :2] - 128).max() >= 15
 
     band = filter_clip(video, fps, "bandpass", 0, 1.5, 2.5, 1).astype(np.float32)
     band_expect = 128 + 3 * np.sin(2 * np.pi * 2 * np.arange(count) / count)
@@ -710,6 +864,9 @@ def _self_test() -> None:
     level[4:] = 4
     made[:] = 128 + level * wave[:, None, None, None]
     made += np.linspace(-6, 6, 6, dtype=np.float32)[None, None, :, None]
+    # A little camera-like noise: with a perfectly clean clip the spectrum has a few separate
+    # values only, and the exact median and the histogram median land on different ones.
+    made += np.random.default_rng(7).normal(0, 1.5, made.shape).astype(np.float32)
     made = np.clip(np.rint(made), 0, 255).astype(np.uint8)
     for mode, cut, lo, hi, amp, use_colors in (
         ("highpass", 1.0, 0.0, 0.0, 2.0, False),
@@ -801,6 +958,32 @@ def _self_test() -> None:
         seen_out += 1
     reader.release()
     assert seen_out == produced
+
+    exe = find_ffmpeg()
+    if exe is None:
+        print("audio test skipped: no ffmpeg")
+    else:
+        hidden = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+        sound_in = os.path.join(folder, "sound-in.mp4")
+        sound_out = os.path.join(folder, "sound-out.mp4")
+        subprocess.run(
+            [exe, "-v", "error", "-y",
+             "-f", "lavfi", "-i", "testsrc=size=64x48:rate=30:duration=3",
+             "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+             "-c:v", "mpeg4", "-c:a", "aac", "-shortest", sound_in],
+            check=True, capture_output=True, creationflags=hidden,
+        )
+        written, out_fps = render_clip(sound_in, sound_out, "highpass", 2.0, 1.0, 3.0, 2.0, None, 2.0)
+        assert add_audio(sound_in, sound_out, written / out_fps)
+        probe = subprocess.run([exe, "-i", sound_out], capture_output=True, text=True, creationflags=hidden)
+        assert "Audio:" in probe.stderr and "Video:" in probe.stderr
+        reader = cv2.VideoCapture(sound_out)
+        assert int(reader.get(cv2.CAP_PROP_FRAME_COUNT)) == written
+        reader.release()
+        silent = os.path.join(folder, "silent.mp4")
+        write_video(silent, made, fps)
+        assert not add_audio(silent, sound_out, 1.0)
+        print("audio test: ok")
     print("temporal tests: ok")
 
 
