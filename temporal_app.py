@@ -20,8 +20,12 @@ from tkinter import filedialog, messagebox
 
 import cv2
 import numpy as np
-import segno
 from PIL import Image, ImageTk
+
+try:
+    import segno  # only for the help QR: the zip version runs without it
+except ImportError:
+    segno = None
 
 from temporal import SPECTRUM_FPS, Stopped, add_audio, find_ffmpeg, _progress_line, clip_needs_chunks, filter_clip, fit_size, load_frames, render_clip, write_video
 
@@ -570,12 +574,16 @@ class TemporalApp:
         return self._qr_cache[self.lang]
 
     def _paint_qr_small(self) -> None:
+        if segno is None:
+            return
         base = self._qr_base()
         side = 120
         self.qr_small_photo = ImageTk.PhotoImage(base.resize((side, side), Image.LANCZOS))
         self.canvas.itemconfigure(self.qr_small, image=self.qr_small_photo)
 
     def _toggle_qr(self, _event=None) -> None:
+        if segno is None:
+            return
         self.qr_big = not self.qr_big
         if self.qr_big:
             self.qr_overlay.place(x=0, y=0, relwidth=1, relheight=1)
@@ -1269,8 +1277,9 @@ class TemporalApp:
             self.canvas.itemconfigure(self.placeholder, state="normal")
             if self.image_id is not None:
                 self.canvas.itemconfigure(self.image_id, state="hidden")
-            self.canvas.coords(self.qr_small, width - 12, height - 12)
-            self.canvas.itemconfigure(self.qr_small, state="normal")
+            if segno is not None:
+                self.canvas.coords(self.qr_small, width - 12, height - 12)
+                self.canvas.itemconfigure(self.qr_small, state="normal")
             if self.new_version:
                 x, y = 12, height - 12
                 self.canvas.coords(self.update_box, x, y - 40, x + 40, y)

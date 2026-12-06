@@ -6,7 +6,7 @@
 
 ## Телефон
 
-Свали **Temporal-FFT-2.1.apk** от [Releases](https://github.com/smouky577/temporal-fft/releases) и го инсталирай. Ако Android попита, разреши инсталация от този файл.
+Свали **Temporal-FFT-2.2.apk** от [Releases](https://github.com/smouky577/temporal-fft/releases) и го инсталирай. Ако Android попита, разреши инсталация от този файл.
 
 Кодът за телефона е в папката `android`.
 
@@ -22,9 +22,9 @@
 
 ## Windows
 
-Най-лесно: свали **Temporal-FFT-2.0.exe** от [Release 2.0](https://github.com/smouky577/temporal-fft/releases/tag/v2.0) и го пусни с двоен клик. Не трябва Python и нищо не се инсталира, а звукът също работи. Файлът е около 113 MB и тръгва за няколко секунди, защото първо се разархивира. Ако Windows покаже „Windows protected your PC“, натисни „More info“ → „Run anyway“.
+Най-лесно: свали **Temporal-FFT-2.2.exe** от [Release 2.2](https://github.com/smouky577/temporal-fft/releases/tag/v2.2) и го пусни с двоен клик. Не трябва Python и нищо не се инсталира, а звукът също работи. Файлът е около 115 MB и тръгва за няколко секунди, защото първо се разархивира. Ако Windows покаже „Windows protected your PC“, натисни „More info“ → „Run anyway“.
 
-Друг начин, ако имаш Python: свали **Temporal-FFT-Windows-2.0.zip** от [Release 2.0](https://github.com/smouky577/temporal-fft/releases/tag/v2.0). Цъкни върху името на zip файла. Той се сваля цял.
+Друг начин, ако имаш Python: свали **Temporal-FFT-Windows-2.2.zip** от [Release 2.2](https://github.com/smouky577/temporal-fft/releases/tag/v2.2). Цъкни върху името на zip файла. Той се сваля цял.
 
 Не отваряй `temporal_app.py` и `temporal.py` в сайта и не копирай текста в нов файл. Така файловете само се показват, не се свалят.
 
@@ -39,10 +39,10 @@
 Батникът търси Python в този ред: `C:\Python314\pythonw.exe`, после `pyw -3`, после `pythonw`. Ако нямаш Python, свали го от python.org и пусни веднъж:
 
 ```bat
-py -3 -m pip install opencv-python numpy pillow imageio-ffmpeg
+py -3 -m pip install opencv-python numpy pillow imageio-ffmpeg segno
 ```
 
-`imageio-ffmpeg` е нужен само за звука. Без него програмата работи, но видеото е без звук.
+`imageio-ffmpeg` е нужен само за звука. Без него програмата работи, но видеото е без звук. `segno` е само за QR кода с помощ. Без него няма QR.
 
 Ако прозорецът не се появи, отвори папката в командния ред и пусни:
 
@@ -65,7 +65,9 @@ C:\Python314\python.exe temporal_app.py
 
 **Черно-бяло** и **Цветове** се включват поотделно. Ако и двата са изключени, движението се рисува върху сиво.
 
-Звук: при Бързи, Бавни и Лента звукът се копира от оригинала, защото кадрите и скоростта остават същите. На Windows за това трябва ffmpeg (от `imageio-ffmpeg`, от PATH или `ffmpeg.exe` до програмата). Спектърът е без звук, защото там кадрите са честоти, а не моменти от времето.
+Звук: при Бързи, Бавни и Лента звукът се копира от оригинала, защото кадрите и скоростта остават същите. На Windows за това трябва ffmpeg (от `imageio-ffmpeg`, от PATH или `ffmpeg.exe` до програмата). Спектърът е без звук, защото там кадрите са честоти, а не моменти от времето. Прегледът пуска звука и на телефона, и на Windows.
+
+Докато няма отворен клип, долу вдясно има малък QR код с пълно обяснение на бутоните, режимите и плъзгачите (на езика от знаменцето). Цъкни го и става голям, за да го снимаш с телефона. Ако в GitHub има по-нова версия, долу вляво се показва стрелка нагоре с номера ѝ. Цъкни я и се отваря страницата за сваляне.
 
 ---
 
@@ -77,7 +79,7 @@ There is a phone app and a Windows app. The clip and the save location are chose
 
 ## Phone
 
-Download **Temporal-FFT-2.1.apk** from [Releases](https://github.com/smouky577/temporal-fft/releases) and install it. Allow installation from this file if Android asks.
+Download **Temporal-FFT-2.2.apk** from [Releases](https://github.com/smouky577/temporal-fft/releases) and install it. Allow installation from this file if Android asks.
 
 The phone source is in the `android` folder.
 
@@ -93,9 +95,9 @@ At the bottom right of the black screen there is a small QR code with a full gui
 
 ## Windows
 
-Easiest: download **Temporal-FFT-2.0.exe** from [Release 2.0](https://github.com/smouky577/temporal-fft/releases/tag/v2.0) and double-click it. No Python is needed, nothing is installed, and the sound works too. The file is about 113 MB and takes a few seconds to start, because it unpacks itself first. If Windows shows "Windows protected your PC", click "More info" → "Run anyway".
+Easiest: download **Temporal-FFT-2.2.exe** from [Release 2.2](https://github.com/smouky577/temporal-fft/releases/tag/v2.2) and double-click it. No Python is needed, nothing is installed, and the sound works too. The file is about 115 MB and takes a few seconds to start, because it unpacks itself first. If Windows shows "Windows protected your PC", click "More info" → "Run anyway".
 
-Another way, if you have Python: download **Temporal-FFT-Windows-2.0.zip** from [Release 2.0](https://github.com/smouky577/temporal-fft/releases/tag/v2.0). Click the zip file name. The whole archive downloads.
+Another way, if you have Python: download **Temporal-FFT-Windows-2.2.zip** from [Release 2.2](https://github.com/smouky577/temporal-fft/releases/tag/v2.2). Click the zip file name. The whole archive downloads.
 
 Do not open `temporal_app.py` or `temporal.py` on the site and do not paste them into a new file. That only shows the text.
 
@@ -110,10 +112,10 @@ Double-click `Temporal FFT.bat`. Keep the three files in the same folder.
 The batch file looks for Python in this order: `C:\Python314\pythonw.exe`, then `pyw -3`, then `pythonw`. If you do not have Python, get it from python.org and run once:
 
 ```bat
-py -3 -m pip install opencv-python numpy pillow imageio-ffmpeg
+py -3 -m pip install opencv-python numpy pillow imageio-ffmpeg segno
 ```
 
-`imageio-ffmpeg` is only needed for the sound. Without it the program works, but the video has no sound.
+`imageio-ffmpeg` is only needed for the sound. Without it the program works, but the video has no sound. `segno` is only for the help QR code. Without it there is no QR.
 
 If the window does not open, open the folder in a command prompt and run:
 
@@ -136,4 +138,6 @@ On Windows the **Size** button shows the width and the duration in seconds. The 
 
 **Black and white** and **Colors** turn on separately. With both off, the motion is drawn on gray.
 
-Sound: in Fast, Slow, and Band the sound is copied from the original, because the frames and the speed stay the same. On Windows this needs ffmpeg (from `imageio-ffmpeg`, from PATH, or `ffmpeg.exe` next to the program). Spectrum has no sound, because its frames are frequencies, not moments in time.
+Sound: in Fast, Slow, and Band the sound is copied from the original, because the frames and the speed stay the same. On Windows this needs ffmpeg (from `imageio-ffmpeg`, from PATH, or `ffmpeg.exe` next to the program). Spectrum has no sound, because its frames are frequencies, not moments in time. The preview plays the sound on both the phone and Windows.
+
+While no clip is open, a small QR code at the bottom right holds a full guide to the buttons, modes and sliders (in the language of the flag). Click it to make it big and scan it with your phone. If GitHub has a newer version, an up arrow with its number shows at the bottom left. Click it to open the download page.

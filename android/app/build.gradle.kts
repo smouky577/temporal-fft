@@ -22,8 +22,8 @@ android {
         applicationId = "com.drbaysinger.temporalfft"
         minSdk = 26
         targetSdk = 34
-        versionCode = 18
-        versionName = "2.1"
+        versionCode = 19
+        versionName = "2.2"
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
