@@ -6,15 +6,19 @@ The command-line script needed the file names up front. This window asks.
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 import sys
 import threading
 import time
 import tkinter as tk
+import urllib.request
+import webbrowser
 from tkinter import filedialog, messagebox
 
 import cv2
 import numpy as np
+import segno
 from PIL import Image, ImageTk
 
 from temporal import SPECTRUM_FPS, Stopped, add_audio, _progress_line, clip_needs_chunks, filter_clip, fit_size, load_frames, render_clip, write_video
@@ -38,6 +42,123 @@ BTC = (
 
 MODES = ("highpass", "lowpass", "bandpass", "spectrum")
 SAVE_TYPES = (("MP4", "*.mp4"), ("AVI", "*.avi"))
+# The Windows version. The arrow for a new version compares the GitHub release tag with it.
+VERSION = "2.2"
+LATEST_RELEASE = "https://api.github.com/repos/smouky577/temporal-fft/releases/latest"
+
+HELP_BG = """TEMPORAL FFT – как работи
+Всеки пиксел и всеки цвят се следи във времето: колко бързо се мени. 1 Hz = веднъж в секунда. Най-бързото, което се вижда, е половината от fps (15 Hz при 30 fps).
+
+БУТОНИ
+• Отвори клип – избира клип.
+• Обработи – питаш къде да се запише, после чете клипа, филтрира го и записва резултата там.
+• Отказ – спира обработката.
+• Пусни / Спри – пуска клипа, след обработка – резултата. Плъзгачът над него мести кадъра.
+
+РЕЖИМИ
+• Бързи – усилва това, което се мени по-бързо от Граница: трептене, вибрации.
+• Бавни – оставя само промените, по-бавни от Граница. Бързото и шумът се размазват.
+• Лента – усилва само честотите между Долна и Горна.
+• Спектър – всеки кадър е една честота между Долна и Горна. Светлото е силно движение с тази честота. Записва се с 10 кадъра/с, без звук.
+
+ИЗГЛЕД
+• Двата изключени – движението се рисува върху сиво.
+• Цветове – картината остава, усиленото се добавя върху нея.
+• Черно-бяло – същото, но в черно-бяло.
+Включва се само единият.
+
+ПЛЪЗГАЧИ
+• Граница (Бързи, Бавни) – 0,2–12 Hz.
+• Долна и Горна (Лента, Спектър) – 0,1–16 Hz.
+• Усилване – колко силно е движението, 0,5–8×. При Спектър – колко светъл е.
+• Бавни в сиво: Усилване 1–20×, неподвижното става сиво. Махат се общите промени на целия кадър (яркост на камерата). За големи усилвания ползвай стойка.
+
+РАЗМЕР
+• Ширина – 320–1920 px, до нея се вижда височината. Оригинал – без смаляване.
+• Време – 1–60 сек от началото. Цял клип – целият.
+Голям размер и дълъг клип искат много памет и време."""
+
+HELP_EN = """TEMPORAL FFT – how it works
+Every pixel and every color is followed through time: how fast it changes. 1 Hz = once a second. The fastest you can see is half the fps (15 Hz at 30 fps).
+
+BUTTONS
+• Open clip – picks a clip.
+• Process – asks where to save, then reads the clip, filters it and saves the result there.
+• Cancel – stops the processing.
+• Play / Stop – plays the clip, after processing – the result. The slider above it moves the frame.
+
+MODES
+• Fast – amplifies what changes faster than the Cutoff: flicker, vibration.
+• Slow – keeps only the changes slower than the Cutoff. Quick motion and noise blur away.
+• Band – amplifies only the speeds between Low and High.
+• Spectrum – every frame is one speed between Low and High. Bright means strong motion at that speed. Saved at 10 frames/s, no sound.
+
+LOOK
+• Both off – the motion is drawn on gray.
+• Colors – the picture stays, the amplified part is added to it.
+• Black & white – the same, in black and white.
+Only one can be on.
+
+SLIDERS
+• Cutoff (Fast, Slow) – 0.2–12 Hz.
+• Low and High (Band, Spectrum) – 0.1–16 Hz.
+• Gain – how strong the motion is, 0.5–8×. In Spectrum – how bright it is.
+• Slow on gray: Gain 1–20×, still areas turn gray. Changes of the whole frame (camera brightness) are taken away. For high gain use a stand.
+
+SIZE
+• Width – 320–1920 px, the height is shown next to it. Original – not scaled down.
+• Duration – 1–60 sec from the start. Whole clip – all of it.
+A big size and a long clip need a lot of memory and time."""
+
+
+def help_qr_image(text: str, cell: int, quiet: int = 4) -> Image.Image:
+    """QR code with the help text: black on white, UTF-8, level L, [quiet] modules of margin, [cell] px per module."""
+    qr = segno.make_qr(text, error="l", boost_error=False, encoding="utf-8")
+    rows = [list(row) for row in qr.matrix]
+    modules = len(rows)
+    dots = np.array(rows, dtype=bool)
+    image = np.full((modules + quiet * 2, modules + quiet * 2), 255, np.uint8)
+    image[quiet:quiet + modules, quiet:quiet + modules][dots] = 0
+    big = np.repeat(np.repeat(image, cell, axis=0), cell, axis=1)
+    return Image.fromarray(big, "L")
+
+
+def version_tuple(text: str) -> tuple[int, ...]:
+    parts = []
+    for bit in text.strip().lstrip("vV").split("."):
+        digits = "".join(ch for ch in bit if ch.isdigit())
+        parts.append(int(digits) if digits else 0)
+    return tuple(parts)
+
+
+def is_newer(candidate: str, current: str) -> bool:
+    """Compares dotted versions number by number, so 2.0 > 1.9 and 1.10 > 1.9."""
+    a, b = version_tuple(candidate), version_tuple(current)
+    size = max(len(a), len(b))
+    return a + (0,) * (size - len(a)) > b + (0,) * (size - len(b))
+
+
+def find_new_version() -> tuple[str, str] | None:
+    """Asks GitHub for the latest release. Returns (version, page) only if it is newer. Blocking."""
+    try:
+        request = urllib.request.Request(
+            LATEST_RELEASE,
+            headers={"Accept": "application/vnd.github+json", "User-Agent": "TemporalFFT-Windows"},
+        )
+        with urllib.request.urlopen(request, timeout=5) as response:
+            if response.status != 200:
+                return None
+            data = json.loads(response.read().decode("utf-8"))
+        latest = str(data.get("tag_name", "")).strip().lstrip("vV")
+        page = str(data.get("html_url", ""))
+        # A release with only the phone APK is no news for Windows.
+        names = [str(asset.get("name", "")).lower() for asset in data.get("assets", []) or []]
+        windows = any(name.endswith((".exe", ".zip")) for name in names)
+        if latest and windows and page.startswith("https://github.com/") and is_newer(latest, VERSION):
+            return latest, page
+    except Exception:
+        pass
+    return None
 
 UI = {
     "bg": {
@@ -87,6 +208,7 @@ UI = {
         "adding_audio": "Добавя звука…",
         "error": "Грешка",
         "stopped": "Спряно.",
+        "qr_close": "Сканирай с телефона. Цъкни, за да затвориш.",
     },
     "en": {
         "hint": "fast  ·  slow  ·  band  ·  spectrum  ·  size",
@@ -135,6 +257,7 @@ UI = {
         "adding_audio": "Adding the audio…",
         "error": "Error",
         "stopped": "Stopped.",
+        "qr_close": "Scan it with your phone. Click to close.",
     },
 }
 
@@ -277,6 +400,12 @@ class TemporalApp:
         self.lang = "bg"
         self.clip_info = None
         self._ready = False
+        self.qr_big = False
+        self._qr_cache: dict[str, Image.Image] = {}
+        self.qr_small_photo = None
+        self.qr_big_photo = None
+        self._qr_big_key = None
+        self.new_version: tuple[str, str] | None = None
 
         self._build()
         self._place_window()
@@ -287,6 +416,70 @@ class TemporalApp:
         if visible:
             self.root.deiconify()
             self.root.lift()
+            threading.Thread(target=self._check_version, daemon=True).start()
+
+    def _check_version(self) -> None:
+        found = find_new_version()
+        if found:
+            try:
+                self.root.after(0, lambda: self._set_new_version(found))
+            except (tk.TclError, RuntimeError):
+                pass
+
+    def _set_new_version(self, found: tuple[str, str]) -> None:
+        self.new_version = found
+        self.canvas.itemconfigure(self.update_text, text=found[0])
+        self._draw()
+
+    def _open_new_version(self, _event=None) -> None:
+        if self.new_version:
+            webbrowser.open(self.new_version[1])
+
+    def _qr_base(self) -> Image.Image:
+        """The QR at 1 px per module for the current language."""
+        if self.lang not in self._qr_cache:
+            self._qr_cache[self.lang] = help_qr_image(HELP_EN if self.lang == "en" else HELP_BG, 1)
+        return self._qr_cache[self.lang]
+
+    def _paint_qr_small(self) -> None:
+        base = self._qr_base()
+        side = 120
+        self.qr_small_photo = ImageTk.PhotoImage(base.resize((side, side), Image.LANCZOS))
+        self.canvas.itemconfigure(self.qr_small, image=self.qr_small_photo)
+
+    def _toggle_qr(self, _event=None) -> None:
+        self.qr_big = not self.qr_big
+        if self.qr_big:
+            self.qr_overlay.place(x=0, y=0, relwidth=1, relheight=1)
+            tk.Misc.lift(self.qr_overlay)  # Canvas.lift raises canvas items, not the widget
+            self.root.update_idletasks()
+            self._draw_qr_big()
+        else:
+            self.qr_overlay.place_forget()
+
+    def _close_qr(self) -> None:
+        if self.qr_big:
+            self._toggle_qr()
+
+    def _draw_qr_big(self) -> None:
+        """Black window with the QR as big as fits, whole pixels per module so it stays sharp."""
+        if not self.qr_big:
+            return
+        width = max(1, self.qr_overlay.winfo_width())
+        height = max(1, self.qr_overlay.winfo_height())
+        base = self._qr_base()
+        room = min(width - 24, height - 64)
+        cell = max(1, room // base.width)
+        key = (self.lang, cell)
+        if key != self._qr_big_key:
+            side = base.width * cell
+            self.qr_big_photo = ImageTk.PhotoImage(base.resize((side, side), Image.NEAREST))
+            self.qr_overlay.itemconfigure(self.qr_big_image, image=self.qr_big_photo)
+            self._qr_big_key = key
+        side = base.width * cell
+        middle = (height - 40) // 2
+        self.qr_overlay.coords(self.qr_big_image, width // 2, middle)
+        self.qr_overlay.coords(self.qr_big_note, width // 2, min(height - 18, middle + side // 2 + 22))
 
     def _place_window(self) -> None:
         width, height = 1180, 780
@@ -357,6 +550,28 @@ class TemporalApp:
             font=("Segoe UI", 13),
             justify="center",
         )
+        # Empty preview: help QR bottom right, arrow for a new version bottom left.
+        self.qr_small = self.canvas.create_image(0, 0, anchor="se", state="hidden")
+        self.canvas.tag_bind(self.qr_small, "<Button-1>", self._toggle_qr)
+        self.canvas.tag_bind(self.qr_small, "<Enter>", lambda _e: self.canvas.configure(cursor="hand2"))
+        self.canvas.tag_bind(self.qr_small, "<Leave>", lambda _e: self.canvas.configure(cursor=""))
+        arrow = dict(fill="#d9d9d9", width=3, capstyle="round", joinstyle="round", state="hidden", tags="update")
+        self.update_box = self.canvas.create_rectangle(0, 0, 1, 1, fill="#1c1f1b", outline="", state="hidden", tags="update")
+        self.update_head = self.canvas.create_line(0, 0, 1, 1, **arrow)
+        self.update_stem = self.canvas.create_line(0, 0, 1, 1, **arrow)
+        self.update_text = self.canvas.create_text(
+            0, 0, text="", anchor="w", fill="#d9d9d9", font=("Segoe UI", 11), state="hidden", tags="update"
+        )
+        self.canvas.tag_bind("update", "<Button-1>", self._open_new_version)
+        self.canvas.tag_bind("update", "<Enter>", lambda _e: self.canvas.configure(cursor="hand2"))
+        self.canvas.tag_bind("update", "<Leave>", lambda _e: self.canvas.configure(cursor=""))
+        # The big QR covers the whole window: the preview alone is too low for a sharp, scannable code.
+        self.qr_overlay = tk.Canvas(self.root, bg="#000000", highlightthickness=0, bd=0, cursor="hand2")
+        self.qr_big_image = self.qr_overlay.create_image(0, 0)
+        self.qr_big_note = self.qr_overlay.create_text(0, 0, text="", fill=MUTED, font=("Segoe UI", 11))
+        self.qr_overlay.bind("<Button-1>", self._toggle_qr)
+        self.qr_overlay.bind("<Configure>", lambda _e: self._draw_qr_big())
+        self.root.bind("<Escape>", lambda _e: self._close_qr())
         self.canvas.bind("<Configure>", lambda _e: self._draw())
 
         self.seek_row = tk.Frame(self.root, bg=BG)
@@ -552,6 +767,10 @@ class TemporalApp:
         self.seconds_caption.configure(text=self.t("length"))
         self._paint_size()
         self.draw_flag()
+        self.qr_overlay.itemconfigure(self.qr_big_note, text=self.t("qr_close"))
+        self._draw_qr_big()
+        self._paint_qr_small()
+        self._draw()
         self._paint_toggles()
         self._paint_play()
         if self.clip_info:
@@ -887,11 +1106,24 @@ class TemporalApp:
         frame = getattr(self, "_shown", None)
         width = max(1, self.canvas.winfo_width())
         height = max(1, self.canvas.winfo_height())
+        if frame is not None:
+            self._close_qr()
+        for item in (self.qr_small, "update"):
+            self.canvas.itemconfigure(item, state="hidden")
         if frame is None:
             self.canvas.coords(self.placeholder, width // 2, height // 2)
             self.canvas.itemconfigure(self.placeholder, state="normal")
             if self.image_id is not None:
                 self.canvas.itemconfigure(self.image_id, state="hidden")
+            self.canvas.coords(self.qr_small, width - 12, height - 12)
+            self.canvas.itemconfigure(self.qr_small, state="normal")
+            if self.new_version:
+                x, y = 12, height - 12
+                self.canvas.coords(self.update_box, x, y - 40, x + 40, y)
+                self.canvas.coords(self.update_head, x + 8, y - 23, x + 20, y - 35, x + 32, y - 23)
+                self.canvas.coords(self.update_stem, x + 20, y - 34, x + 20, y - 5)
+                self.canvas.coords(self.update_text, x + 48, y - 20)
+                self.canvas.itemconfigure("update", state="normal")
             return
         view = to_gray(frame) if self.gray.get() else frame
         fitted = fit_display(cv2.cvtColor(view, cv2.COLOR_BGR2RGB), width - 12, height - 12)
@@ -1117,6 +1349,28 @@ def main() -> None:
         app.clip_info = None
         app._refresh_limits()
         assert _progress_line("compute", 10, 20, 3, 8, 10, "en") == "Computing 10/20, row 3/8 · up to 1.0 sec"
+        # Help QR: decodes back to the same text, small one only on the empty preview.
+        detector = cv2.QRCodeDetectorAruco() if hasattr(cv2, "QRCodeDetectorAruco") else cv2.QRCodeDetector()
+        for text in (HELP_BG, HELP_EN):
+            image = np.array(help_qr_image(text, 8).convert("RGB"))
+            decoded, _points, _code = detector.detectAndDecode(image)
+            assert decoded == text, "help QR does not decode"
+        app.root.update()
+        assert app.canvas.itemcget(app.qr_small, "state") == "normal"
+        assert app.canvas.itemcget(app.update_text, "state") == "hidden"
+        app._toggle_qr()
+        assert app.qr_overlay.winfo_manager() == "place"
+        assert app.qr_overlay.itemcget(app.qr_big_note, "text").startswith("Сканирай")
+        app._toggle_qr()
+        assert app.qr_overlay.winfo_manager() == ""
+        app._set_new_version(("9.9", "https://github.com/smouky577/temporal-fft/releases/tag/v9.9"))
+        assert app.canvas.itemcget(app.update_text, "state") == "normal"
+        assert app.canvas.itemcget(app.update_text, "text") == "9.9"
+        app._show_bgr(np.zeros((20, 20, 3), np.uint8))
+        assert app.canvas.itemcget(app.qr_small, "state") == "hidden"
+        assert app.canvas.itemcget(app.update_text, "state") == "hidden"
+        assert is_newer("2.2", "2.1") and is_newer("1.10", "1.9") and not is_newer("2.0", "2.0")
+        assert not is_newer("v2.1", "2.2")
         app.root.destroy()
         print("temporal app: ok")
         return

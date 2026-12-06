@@ -71,6 +71,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -724,6 +725,7 @@ private fun FftScreen(onBusy: (Boolean) -> Unit) {
                         if (selected) Ink else Color.White,
                         !busy,
                         Modifier.weight(1f),
+                        padding = 2.dp,
                     ) { mode = id }
                 }
             }
@@ -869,13 +871,14 @@ private fun ActionButton(
     foreground: Color,
     enabled: Boolean,
     modifier: Modifier = Modifier,
+    padding: Dp = 8.dp,
     onClick: () -> Unit,
 ) {
     Button(
         onClick = onClick,
         enabled = enabled,
         modifier = modifier.height(30.dp),
-        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+        contentPadding = PaddingValues(horizontal = padding, vertical = 0.dp),
         colors = ButtonDefaults.buttonColors(
             containerColor = background,
             contentColor = foreground,
@@ -884,7 +887,19 @@ private fun ActionButton(
         ),
         shape = RoundedCornerShape(6.dp),
     ) {
-        Text(text, fontSize = 13.sp, maxLines = 1, textAlign = TextAlign.Center)
+        // A word that does not fit gets a little smaller instead of losing its last letters
+        // ("Spectrum" on a narrow phone or with a big system font).
+        var fontSize by remember(text) { mutableFloatStateOf(13f) }
+        Text(
+            text,
+            fontSize = fontSize.sp,
+            maxLines = 1,
+            softWrap = false,
+            textAlign = TextAlign.Center,
+            onTextLayout = { layout ->
+                if (layout.hasVisualOverflow && fontSize > 9f) fontSize -= 0.5f
+            },
+        )
     }
 }
 

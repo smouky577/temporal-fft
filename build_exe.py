@@ -4,7 +4,7 @@ One file, no Python needed on the other computer. Same way as Motion Extraction:
 a single exe instead of an installer, so there is nothing to install or remove.
 ffmpeg from imageio-ffmpeg goes inside, so the sound is copied there too.
 
-Run with the global Python (needs PyInstaller, OpenCV, NumPy, Pillow, imageio-ffmpeg):
+Run with the global Python (needs PyInstaller, OpenCV, NumPy, Pillow, imageio-ffmpeg, segno for the help QR):
     C:\\Python314\\python.exe build_exe.py
 """
 
