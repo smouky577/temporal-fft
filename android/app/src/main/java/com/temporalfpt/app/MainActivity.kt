@@ -4,6 +4,7 @@ import android.app.ActivityManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.media.MediaPlayer
 import android.net.Uri
@@ -13,9 +14,11 @@ import android.os.Looper
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -28,7 +31,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -53,8 +58,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -430,6 +441,13 @@ private fun FftScreen(onBusy: (Boolean) -> Unit) {
     var frameIndex by remember { mutableIntStateOf(0) }
     var clipFps by remember { mutableFloatStateOf(30f) }
     var playing by remember { mutableStateOf(false) }
+    var qrBig by remember { mutableStateOf(false) }
+    var newVersion by remember { mutableStateOf<NewVersion?>(null) }
+    LaunchedEffect(Unit) {
+        newVersion = withContext(Dispatchers.IO) { findNewVersion(context.applicationContext) }
+    }
+    BackHandler(enabled = qrBig) { qrBig = false }
+    val helpQr = remember(appEnglish) { helpQrBitmap(if (appEnglish) HELP_EN else HELP_BG, 4).asImageBitmap() }
 
     fun showFrame(index: Int) {
         val safe = index.coerceIn(0, (frames - 1).coerceAtLeast(0))
@@ -545,6 +563,85 @@ private fun FftScreen(onBusy: (Boolean) -> Unit) {
                 )
             } else {
                 IntroText()
+            }
+            val empty = image == null || image.isRecycled
+            if (empty && !qrBig) {
+                Image(
+                    bitmap = helpQr,
+                    contentDescription = tr("QR с обяснение", "Help QR"),
+                    filterQuality = FilterQuality.None,
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(10.dp)
+                        .size(56.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable { qrBig = true },
+                )
+            }
+            val update = newVersion
+            if (empty && !qrBig && update != null) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(10.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable {
+                            try {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(update.url)))
+                            } catch (_: Exception) {
+                            }
+                        },
+                ) {
+                    UpdateArrow(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .background(Color(0x55000000), RoundedCornerShape(8.dp))
+                            .padding(9.dp),
+                    )
+                    Text(
+                        update.name,
+                        color = Color.White.copy(alpha = 0.85f),
+                        fontSize = 14.sp,
+                        modifier = Modifier.padding(start = 8.dp, end = 4.dp),
+                    )
+                }
+            }
+            if (empty && qrBig) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black)
+                        .clickable { qrBig = false }
+                        .padding(12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    Image(
+                        bitmap = helpQr,
+                        contentDescription = tr("QR с обяснение", "Help QR"),
+                        filterQuality = FilterQuality.None,
+                        modifier = Modifier
+                            .weight(1f, fill = false)
+                            .aspectRatio(1f)
+                            .clickable {
+                                val ok = saveHelpQr(context, appEnglish)
+                                Toast.makeText(
+                                    context,
+                                    if (ok) tr("Запазено в Pictures/Temporal FFT", "Saved to Pictures/Temporal FFT")
+                                    else tr("Не можах да запазя снимката", "Could not save the picture"),
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                                qrBig = false
+                            },
+                    )
+                    Text(
+                        tr("Цъкни още веднъж за снимка", "Tap again to save a picture"),
+                        color = Color.White,
+                        fontSize = 14.sp,
+                        modifier = Modifier.padding(top = 10.dp),
+                    )
+                }
             }
         }
         if (frames > 0) {
@@ -719,7 +816,11 @@ private fun IntroText() {
         ),
     )
     Column(
-        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 12.dp),
+        // No scrolling: the rest of the guide is in the help QR. The bottom 66 dp stay free
+        // for the QR and the update arrow.
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(start = 20.dp, top = 12.dp, end = 20.dp, bottom = 66.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically),
     ) {
         Text(
@@ -745,21 +846,6 @@ private fun IntroText() {
                 lineHeight = 18.sp,
             )
         }
-        Text(
-            tr(
-                "1 Hz е веднъж в секунда. Най-бързото, което се вижда, е половината от fps: 15 Hz при 30 fps.",
-                "1 Hz is once a second. The fastest you can see is half the fps: 15 Hz at 30 fps.",
-            ),
-            color = Muted,
-            fontSize = 12.sp,
-            lineHeight = 16.sp,
-        )
-        Text(
-            tr("Отвори клип, избери режим и натисни Обработи.", "Open a clip, pick a mode and press Process."),
-            color = Color.White,
-            fontSize = 13.sp,
-            lineHeight = 18.sp,
-        )
     }
 }
 
@@ -863,6 +949,24 @@ private fun SliderLine(title: String, caption: String, slider: @Composable () ->
 }
 
 private val SliderRow = 34.dp
+
+/** Outline up arrow for a newer release, in the style of the other preview icons. */
+@Composable
+private fun UpdateArrow(modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val stroke = Stroke(width = w * 0.11f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        val path = Path().apply {
+            moveTo(w * 0.2f, h * 0.42f)
+            lineTo(w * 0.5f, h * 0.12f)
+            lineTo(w * 0.8f, h * 0.42f)
+            moveTo(w * 0.5f, h * 0.14f)
+            lineTo(w * 0.5f, h * 0.88f)
+        }
+        drawPath(path, Color.White.copy(alpha = 0.85f), style = stroke)
+    }
+}
 
 private fun clock(frame: Int, fps: Float): String {
     val total = (frame / fps.coerceAtLeast(1f)).toInt().coerceAtLeast(0)
