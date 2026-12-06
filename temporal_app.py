@@ -8,7 +8,9 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tkinter as tk
@@ -21,7 +23,7 @@ import numpy as np
 import segno
 from PIL import Image, ImageTk
 
-from temporal import SPECTRUM_FPS, Stopped, add_audio, _progress_line, clip_needs_chunks, filter_clip, fit_size, load_frames, render_clip, write_video
+from temporal import SPECTRUM_FPS, Stopped, add_audio, find_ffmpeg, _progress_line, clip_needs_chunks, filter_clip, fit_size, load_frames, render_clip, write_video
 
 BG = "#10120f"
 RAISED = "#242824"
@@ -360,6 +362,131 @@ def open_player(path: str) -> cv2.VideoCapture:
     return cv2.VideoCapture(path)
 
 
+def extract_wav(media: str) -> str | None:
+    """The clip's sound as a WAV in the temp folder, made by the ffmpeg that is already in the exe.
+    None when there is no ffmpeg or the clip has no sound. Blocking: call off the main thread."""
+    exe = find_ffmpeg()
+    if exe is None or not media or not os.path.isfile(media):
+        return None
+    handle, wav = tempfile.mkstemp(prefix="temporal-fft-", suffix=".wav")
+    os.close(handle)
+    hidden = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    command = [
+        exe, "-v", "error", "-y", "-i", media,
+        "-map", "0:a:0", "-vn", "-ac", "2", "-ar", "44100", "-c:a", "pcm_s16le", wav,
+    ]
+    try:
+        done = subprocess.run(command, capture_output=True, creationflags=hidden, timeout=300)
+        if done.returncode == 0 and os.path.getsize(wav) > 1000:
+            return wav
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        os.remove(wav)
+    except OSError:
+        pass
+    return None
+
+
+def _mci(command: str) -> tuple[int, str]:
+    buffer = ctypes.create_unicode_buffer(256)
+    error = ctypes.windll.winmm.mciSendStringW(command, buffer, 256, 0)
+    return int(error), buffer.value
+
+
+class Sound:
+    """Sound for the player. Windows plays the WAV itself (winmm / MCI), so nothing new goes into the exe.
+    MCI calls stay on the Tk thread; only the ffmpeg step runs in the background."""
+
+    ALIAS = "temporalfft"
+
+    def __init__(self) -> None:
+        self.wav: str | None = None
+        self.ready = False
+        self._token = 0
+
+    def load(self, root: tk.Misc, media: str, on_ready=None) -> None:
+        self.close()
+        self._token += 1
+        token = self._token
+        box: list[str | None] = []
+
+        def work() -> None:
+            box.append(extract_wav(media))
+
+        def poll() -> None:
+            # Tk may only be touched from its own thread, so the worker just leaves the result here.
+            if not box:
+                try:
+                    root.after(50, poll)
+                except tk.TclError:
+                    pass
+                return
+            self._opened(token, box[0], on_ready)
+
+        threading.Thread(target=work, daemon=True).start()
+        root.after(50, poll)
+
+    def _opened(self, token: int, wav: str | None, on_ready) -> None:
+        if token != self._token or wav is None:
+            self._remove(wav)
+            return
+        error, _ = _mci(f'open "{wav}" type waveaudio alias {self.ALIAS}')
+        if error:
+            self._remove(wav)
+            return
+        _mci(f"set {self.ALIAS} time format milliseconds")
+        self.wav = wav
+        self.ready = True
+        if on_ready:
+            on_ready()
+
+    def length_ms(self) -> int:
+        if not self.ready:
+            return 0
+        error, value = _mci(f"status {self.ALIAS} length")
+        return int(value) if not error and value.isdigit() else 0
+
+    def play(self, ms: int) -> None:
+        if not self.ready:
+            return
+        length = self.length_ms()
+        if length and ms >= length:
+            self.stop()
+            return
+        _mci(f"play {self.ALIAS} from {max(0, int(ms))}")
+
+    def stop(self) -> None:
+        if self.ready:
+            _mci(f"stop {self.ALIAS}")
+
+    def position_ms(self) -> int | None:
+        """Where the sound is, or None when it is not playing (stopped, or the sound is shorter than the picture)."""
+        if not self.ready:
+            return None
+        error, mode = _mci(f"status {self.ALIAS} mode")
+        if error or mode != "playing":
+            return None
+        error, value = _mci(f"status {self.ALIAS} position")
+        return int(value) if not error and value.isdigit() else None
+
+    def close(self) -> None:
+        self._token += 1
+        if self.ready:
+            _mci(f"close {self.ALIAS}")
+        self.ready = False
+        self._remove(self.wav)
+        self.wav = None
+
+    @staticmethod
+    def _remove(wav: str | None) -> None:
+        if wav:
+            try:
+                os.remove(wav)
+            except OSError:
+                pass
+
+
 class TemporalApp:
     def __init__(self, visible: bool = True) -> None:
         enable_dpi_awareness()
@@ -406,6 +533,7 @@ class TemporalApp:
         self.qr_big_photo = None
         self._qr_big_key = None
         self.new_version: tuple[str, str] | None = None
+        self.sound = Sound()
 
         self._build()
         self._place_window()
@@ -982,6 +1110,19 @@ class TemporalApp:
         self._refresh_limits()
         self.message.configure(text="", fg=MUTED)
         self.run_btn.configure(state="normal")
+        self._load_sound(path)
+
+    def _load_sound(self, media: str) -> None:
+        self.sound.load(self.root, media, self._sound_ready)
+
+    def _sound_ready(self) -> None:
+        # The sound came after Play was pressed: join in where the picture is.
+        if self.playing:
+            self.sound.play(self._frame_ms(self.play_index))
+
+    def _frame_ms(self, index: int) -> int:
+        fps = self.play_fps if self.play_fps >= 1 else 30.0
+        return int(index * 1000 / fps)
 
     def _clock(self, frame: int) -> str:
         fps = self.play_fps if self.play_fps >= 1 else 30.0
@@ -1058,10 +1199,12 @@ class TemporalApp:
         start = 0 if self.play_index >= self._play_count() - 1 else self.play_index
         self._move_to(start)
         self._play_start = (time.perf_counter(), start)
+        self.sound.play(self._frame_ms(start))
         self._play_tick()
 
     def _stop_play(self) -> None:
         self.playing = False
+        self.sound.stop()
         if self.play_after is not None:
             self.root.after_cancel(self.play_after)
             self.play_after = None
@@ -1077,12 +1220,17 @@ class TemporalApp:
             return
         # Follow the real clock and skip frames: a 240 fps clip cannot be drawn 240 times a second.
         fps = self.play_fps if self.play_fps >= 1 else 30.0
-        t0, i0 = self._play_start
         now = time.perf_counter()
+        heard = self.sound.position_ms()
+        if heard is not None:
+            # While the sound plays it is the clock, so picture and sound cannot drift apart.
+            self._play_start = (now - heard / 1000.0, 0)
+        t0, i0 = self._play_start
         target = i0 + int((now - t0) * fps)
         if target >= count:
             t0, i0, target = now, 0, 0
             self._play_start = (t0, i0)
+            self.sound.play(0)
         if target != self.play_index:
             self._move_to(target)
         wait = (target + 1 - i0) / fps - (time.perf_counter() - t0)
@@ -1091,10 +1239,16 @@ class TemporalApp:
     def _on_seek(self, _value=None) -> None:
         if self._seeking:
             return
-        self._move_to(int(self.seek_var.get()))
+        index = int(self.seek_var.get())
+        self._move_to(index)
+        if self.playing:
+            # Go on from the new place, with the sound.
+            self._play_start = (time.perf_counter(), self.play_index)
+            self.sound.play(self._frame_ms(self.play_index))
 
     def _on_close(self) -> None:
         self._stop_play()
+        self.sound.close()
         self._close_capture()
         self.root.destroy()
 
@@ -1283,6 +1437,56 @@ class TemporalApp:
             if frame is not None:
                 self._show_bgr(frame)
             self._paint_time()
+            self._load_sound(self.view_path)
+
+
+def _sound_self_test() -> None:
+    """The player's sound: ffmpeg makes the WAV, MCI opens it and its clock moves. The track is silent."""
+    exe = find_ffmpeg()
+    if exe is None:
+        if getattr(sys, "frozen", False):
+            raise AssertionError("no ffmpeg in the exe")
+        print("player sound test: skipped (no ffmpeg)")
+        return
+    folder = tempfile.mkdtemp(prefix="temporal-fft-test-")
+    with_sound = os.path.join(folder, "with-sound.mp4")
+    silent = os.path.join(folder, "silent.mp4")
+    hidden = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    video = ["-f", "lavfi", "-i", "color=c=gray:s=64x48:r=30:d=3"]
+    subprocess.run(
+        [exe, "-v", "error", "-y", *video, "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
+         "-t", "3", "-c:v", "mpeg4", "-c:a", "aac", "-shortest", with_sound],
+        check=True, capture_output=True, creationflags=hidden,
+    )
+    subprocess.run(
+        [exe, "-v", "error", "-y", *video, "-c:v", "mpeg4", silent],
+        check=True, capture_output=True, creationflags=hidden,
+    )
+    assert extract_wav(silent) is None, "a clip without sound gave a WAV"
+    root = tk.Tk()
+    root.withdraw()
+    sound = Sound()
+    sound.load(root, with_sound)
+    deadline = time.perf_counter() + 20
+    while not sound.ready and time.perf_counter() < deadline:
+        root.update()
+        time.sleep(0.02)
+    assert sound.ready, "the sound did not open"
+    assert 2800 <= sound.length_ms() <= 3200, sound.length_ms()
+    sound.play(500)
+    time.sleep(0.6)
+    heard = sound.position_ms()
+    assert heard is not None and 900 <= heard <= 1500, heard
+    sound.stop()
+    assert sound.position_ms() is None
+    wav = sound.wav
+    sound.close()
+    assert wav and not os.path.exists(wav), "the WAV was not removed"
+    root.destroy()
+    for name in (with_sound, silent):
+        os.remove(name)
+    os.rmdir(folder)
+    print("player sound test: ok")
 
 
 def main() -> None:
@@ -1372,6 +1576,7 @@ def main() -> None:
         assert is_newer("2.2", "2.1") and is_newer("1.10", "1.9") and not is_newer("2.0", "2.0")
         assert not is_newer("v2.1", "2.2")
         app.root.destroy()
+        _sound_self_test()
         print("temporal app: ok")
         return
     TemporalApp().root.mainloop()
