@@ -55,16 +55,6 @@ def _free_ram() -> int:
     return int(status.ullAvailPhys)
 
 
-def _scaled_size(width: int, height: int, max_width: int | None) -> tuple[int, int]:
-    if width < 2 or height < 2:
-        return 0, 0
-    if max_width is not None and width > max_width:
-        new_w = max(2, int(max_width) - int(max_width) % 2)
-        new_h = max(2, int(round(height * new_w / width / 2.0) * 2))
-        return new_h, new_w
-    return height - height % 2, width - width % 2
-
-
 def _progress_line(
     action: str,
     seen: int,
@@ -119,7 +109,7 @@ def clip_needs_chunks(path: str, max_width: int | None, max_seconds: float | Non
     capture.release()
     if fps < 1 or fps > 240:
         fps = 30.0
-    height, width = _scaled_size(width, height, max_width)
+    width, height = fit_size(width, height, max_width)
     if width < 2 or height < 2:
         return True, 8
     limit = None if max_seconds is None else max(4, int(max_seconds * fps))
