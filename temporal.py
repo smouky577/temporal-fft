@@ -87,21 +87,18 @@ def _row_line(done: int, rows: int, lang: str) -> str:
     return f"Смята ред {done}/{rows}"
 
 
-def chunk_plan(frames: int, height: int, width: int, free_bytes: int) -> tuple[bool, int]:
+def needs_disk(frames: int, height: int, width: int, free_bytes: int) -> bool:
+    """True when the clip may not fit in memory and has to go through files (render_clip)."""
     # float32 frames + complex spectrum + inverse transform + temporaries
     per = max(1, height * width * 3)
     need = per * max(frames, 1) * 20 + 2 * 1024**3
-    if frames > 0 and need <= free_bytes:
-        return False, frames
-    room = min(max(free_bytes // 2, per * 8), 8 * 1024**3)
-    chunk = max(8, int(room // per))
-    return True, chunk
+    return frames <= 0 or need > free_bytes
 
 
-def clip_needs_chunks(path: str, max_width: int | None, max_seconds: float | None) -> tuple[bool, int]:
+def clip_needs_disk(path: str, max_width: int | None, max_seconds: float | None) -> bool:
     capture = cv2.VideoCapture(path)
     if not capture.isOpened():
-        return False, 0
+        return False
     fps = float(capture.get(cv2.CAP_PROP_FPS) or 0)
     count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
     width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
@@ -111,13 +108,13 @@ def clip_needs_chunks(path: str, max_width: int | None, max_seconds: float | Non
         fps = 30.0
     width, height = fit_size(width, height, max_width)
     if width < 2 or height < 2:
-        return True, 8
+        return True
     limit = None if max_seconds is None else max(4, int(max_seconds * fps))
     if count > 0 and limit is not None:
         frames = min(count, limit)
     else:
         frames = count
-    return chunk_plan(frames, height, width, _free_ram())
+    return needs_disk(frames, height, width, _free_ram())
 
 
 def load_frames(path: str, max_width: int | None, max_seconds: float | None, progress=None, cancel=None, lang: str = "bg"):
@@ -493,14 +490,12 @@ def render_clip(
     progress=None,
     cancel=None,
     lang: str = "bg",
-    chunk_frames: int | None = None,
-    overlap_frames: int | None = None,
 ) -> tuple[int, float]:
     """Filter every frame along time, in row strips, and write one file.
 
-    chunk_frames and overlap_frames are accepted and ignored.
+    dest is overwritten at once and removed on an error or a stop, so give it a new file,
+    never one the user wants to keep.
     """
-    del chunk_frames, overlap_frames
     capture = cv2.VideoCapture(path)
     if not capture.isOpened():
         capture.release()
@@ -776,10 +771,9 @@ def _self_test() -> None:
     assert abs(loaded_fps - 24) < 0.2
     filtered = filter_clip(loaded, loaded_fps, "highpass", 1, 0, 0, 3)
     write_video(out, filtered, loaded_fps)
-    chunked, chunk_frames = chunk_plan(1500, 3840, 2160, 16 * 1024**3)
-    assert chunked and 8 <= chunk_frames < 1500
-    once, whole = chunk_plan(300, 480, 270, 16 * 1024**3)
-    assert once is False and whole == 300
+    assert needs_disk(1500, 3840, 2160, 16 * 1024**3)
+    assert not needs_disk(300, 480, 270, 16 * 1024**3)
+    assert needs_disk(0, 480, 270, 16 * 1024**3)
 
     check = cv2.VideoCapture(out)
     ok, frame = check.read()
@@ -802,8 +796,6 @@ def _self_test() -> None:
         2,
         None,
         None,
-        chunk_frames=8,
-        overlap_frames=2,
     )
     assert produced == 20
     assert abs(produced_fps - 10) < 0.2
@@ -910,8 +902,7 @@ def _self_test() -> None:
     assert _spectrum_levels(2.0, 2.0) == (0.0, 2.0)
     assert _spectrum_levels(1.0, 3.0) == (1.0, 2.0)
 
-    sooner, _ = chunk_plan(200, 270, 480, 3 * 1024**3)
-    assert sooner is True
+    assert needs_disk(200, 270, 480, 3 * 1024**3)
 
     spec_in = os.path.join(folder, "spec-in.mp4")
     spec_out = os.path.join(folder, "spec-out.mp4")

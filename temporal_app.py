@@ -27,7 +27,7 @@ try:
 except ImportError:
     segno = None
 
-from temporal import SPECTRUM_FPS, Stopped, add_audio, find_ffmpeg, _progress_line, clip_needs_chunks, filter_clip, fit_size, load_frames, render_clip, write_video
+from temporal import SPECTRUM_FPS, Stopped, add_audio, find_ffmpeg, _progress_line, clip_needs_disk, filter_clip, fit_size, load_frames, render_clip, write_video
 
 BG = "#10120f"
 RAISED = "#242824"
@@ -214,6 +214,7 @@ UI = {
         "adding_audio": "Добавя звука…",
         "error": "Грешка",
         "stopped": "Спряно.",
+        "same_file": "Това е самият клип. Избери друго име, за да не се загуби оригиналът.",
         "qr_close": "Сканирай с телефона. Цъкни, за да затвориш.",
     },
     "en": {
@@ -263,6 +264,7 @@ UI = {
         "adding_audio": "Adding the audio…",
         "error": "Error",
         "stopped": "Stopped.",
+        "same_file": "This is the clip itself. Choose another name, so the original is not lost.",
         "qr_close": "Scan it with your phone. Click to close.",
     },
 }
@@ -354,6 +356,42 @@ def show_about(root: tk.Tk) -> None:
     window.geometry(f"{width}x{height}+{parent_x}+{parent_y}")
     window.grab_set()
     window.focus_set()
+
+
+def same_file(first: str, second: str) -> bool:
+    try:
+        return os.path.samefile(first, second)
+    except OSError:  # one of them does not exist yet
+        return os.path.normcase(os.path.abspath(first)) == os.path.normcase(os.path.abspath(second))
+
+
+def remove_quietly(path: str | None) -> None:
+    if path:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def put_in_place(part: str, dest: str) -> str:
+    """Give the finished file its name, over an old file if there is one. Returns the name used.
+
+    Windows refuses when another program holds the old file open. The result may have taken
+    minutes, so then it is kept next to it as "name (2).mp4".
+    """
+    try:
+        os.replace(part, dest)
+        return dest
+    except PermissionError:
+        if not os.path.exists(dest):
+            raise
+    root, ext = os.path.splitext(dest)
+    number = 2
+    while os.path.exists(f"{root} ({number}){ext}"):
+        number += 1
+    free = f"{root} ({number}){ext}"
+    os.rename(part, free)
+    return free
 
 
 def open_player(path: str) -> cv2.VideoCapture:
@@ -1318,10 +1356,15 @@ class TemporalApp:
         )
         if not dest:
             return
+        if same_file(dest, self.path):
+            messagebox.showerror("Temporal FFT", self.t("same_file"))
+            return
         mode = self.mode_var.get()
         cutoff = float(self.cutoff_var.get())
         low = min(float(self.low_var.get()), float(self.high_var.get()))
         high = max(float(self.low_var.get()), float(self.high_var.get()))
+        # Slow has its own gain, and only on gray: with Colors or Black & white its slider is
+        # hidden (_apply_mode) and filter_clip does not use the value.
         gain = float(self.slow_gain_var.get() if self.mode_var.get() == "lowpass" else self.gain_var.get())
         max_width = None if self.full_size.get() else int(self.width_var.get())
         max_seconds = None if self.full_clip.get() else float(self.seconds_var.get())
@@ -1342,15 +1385,22 @@ class TemporalApp:
         ).start()
 
     def _work(self, src, dest, mode, cutoff, low, high, gain, max_width, max_seconds, gray, colors) -> None:
+        # Everything goes into a new file next to dest. dest itself is touched only at the end
+        # (_done), so a stop or an error never costs the user an older file.
+        part = None
         try:
             def note(text: str) -> None:
                 self._status(text)
 
-            chunked, chunk_frames = clip_needs_chunks(src, max_width, max_seconds)
-            if chunked:
+            handle, part = tempfile.mkstemp(
+                prefix="temporal-fft-", suffix=os.path.splitext(dest)[1], dir=os.path.dirname(dest) or "."
+            )
+            os.close(handle)
+            frames = None
+            if clip_needs_disk(src, max_width, max_seconds):
                 written, clip_fps = render_clip(
                     src,
-                    dest,
+                    part,
                     mode,
                     cutoff,
                     low,
@@ -1363,9 +1413,7 @@ class TemporalApp:
                     note,
                     lambda: self.cancel_flag,
                     lang=self.lang,
-                    chunk_frames=chunk_frames,
                 )
-                self.frames = None
             else:
                 probe = cv2.VideoCapture(src)
                 fps_guess = float(probe.get(cv2.CAP_PROP_FPS) or 30)
@@ -1388,34 +1436,45 @@ class TemporalApp:
 
                 if mode == "spectrum":
                     clip_fps = SPECTRUM_FPS
-                write_video(dest, saved, clip_fps, writing, lambda: self.cancel_flag, self.lang)
-                self.frames = result
+                write_video(part, saved, clip_fps, writing, lambda: self.cancel_flag, self.lang)
+                frames = result
                 written = int(result.shape[0])
             with_audio = False
             if mode != "spectrum" and not self.cancel_flag:
                 note(self.t("adding_audio"))
-                with_audio = add_audio(src, dest, written / float(clip_fps))
-            self.view_path = dest
-            self.source_count = written
-            self.play_fps = float(clip_fps)
-            self._show_result = True
-            name = os.path.basename(dest)
+                with_audio = add_audio(src, part, written / float(clip_fps))
+            if self.cancel_flag:
+                raise Stopped()
             if mode == "spectrum":
                 note_text = self.t("spectrum_note")
             else:
                 note_text = self.t("audio_note") if with_audio else self.t("silent_note")
-            done_text = self.t("done").format(name=name, note=note_text)
-            self.root.after(0, lambda done_text=done_text: self._finish(done_text))
+            self.root.after(0, lambda: self._done(part, dest, frames, written, float(clip_fps), note_text))
         except Stopped:
-            try:
-                os.remove(dest)
-            except OSError:
-                pass
+            remove_quietly(part)
             text = self.t("stopped")
             self.root.after(0, lambda text=text: self._finish(text, error=False))
         except Exception as exc:
+            remove_quietly(part)
             text = str(exc) or self.t("error")
             self.root.after(0, lambda text=text: self._finish(text, error=True))
+
+    def _done(self, part: str, dest: str, frames, written: int, fps: float, note: str) -> None:
+        """On the main thread: the player lets go of dest, then the result takes its place."""
+        self._stop_play()
+        self._close_capture()
+        try:
+            dest = put_in_place(part, dest)
+        except OSError as exc:
+            remove_quietly(part)
+            self._finish(str(exc) or self.t("error"), error=True)
+            return
+        self.frames = frames
+        self.view_path = dest
+        self.source_count = written
+        self.play_fps = fps
+        self._show_result = True
+        self._finish(self.t("done").format(name=os.path.basename(dest), note=note))
 
     def _status(self, text: str) -> None:
         self.root.after(0, lambda: self.message.configure(text=text, fg=MUTED))
@@ -1496,6 +1555,99 @@ def _sound_self_test() -> None:
         os.remove(name)
     os.rmdir(folder)
     print("player sound test: ok")
+
+
+def _save_self_test(app: TemporalApp) -> None:
+    """A stop or an error leaves an older file as it was; a good run replaces it."""
+    global clip_needs_disk, add_audio
+    real_disk, real_audio = clip_needs_disk, add_audio
+    folder = tempfile.mkdtemp(prefix="temporal-fft-test-")
+    src, dest = os.path.join(folder, "in.mp4"), os.path.join(folder, "out.mp4")
+    noise = np.random.default_rng(1).integers(0, 255, (24, 48, 64, 3), dtype=np.uint8)
+    write_video(src, noise, 30)
+    write_video(dest, noise[:8], 30)
+
+    def content(path: str) -> bytes:
+        with open(path, "rb") as file:
+            return file.read()
+
+    def run(mode: str = "highpass") -> None:
+        app._work(src, dest, mode, 1.0, 0.5, 3.0, 3.0, None, None, False, False)
+        app.root.update()
+
+    def broken(*_args):
+        raise RuntimeError("test")
+
+    def stop_late(*_args):
+        app.cancel_flag = True
+        return True
+
+    errors = []
+    real_box = messagebox.showerror
+    messagebox.showerror = lambda _title, text: errors.append(text)
+    app._load_sound = lambda _media: None  # these clips are silent; _sound_self_test covers the sound
+    original, old = content(src), content(dest)
+    try:
+        for disk in (False, True):
+            clip_needs_disk = lambda *_args, disk=disk: disk
+            # The player shows the older file, as after a first run.
+            app._close_capture()
+            app.frames = None
+            app.view_path = dest
+            assert app._frame_at(0) is not None
+            app.cancel_flag = True
+            run()
+            assert content(dest) == old, "a stop changed the older file"
+            app.cancel_flag = False
+            add_audio = stop_late
+            run()
+            assert content(dest) == old, "a late stop changed the older file"
+            app.cancel_flag = False
+            add_audio = broken
+            run()
+            assert content(dest) == old and errors == ["test"], "an error changed the older file"
+            errors.clear()
+            add_audio = real_audio
+            assert sorted(os.listdir(folder)) == ["in.mp4", "out.mp4"], os.listdir(folder)
+            assert app._frame_at(0) is not None
+            run()
+            assert not errors, errors
+            assert content(dest) != old and app.view_path == dest and app.source_count == 24
+            assert (app.frames is None) == disk
+            old = content(dest)
+            run("spectrum")  # once more over a file the player has just shown
+            assert content(dest) != old and app.view_path == dest
+            old = content(dest)
+            # Another program holds the older file: the result is kept under a free name.
+            holder = open_player(dest)
+            run()
+            holder.release()
+            extra = os.path.join(folder, "out (2).mp4")
+            assert content(dest) == old and app.view_path == extra and not errors
+            app._close_capture()
+            os.remove(extra)
+            assert sorted(os.listdir(folder)) == ["in.mp4", "out.mp4"], os.listdir(folder)
+        assert content(src) == original
+        # The clip itself is refused as the place to save.
+        real_ask = filedialog.asksaveasfilename
+        filedialog.asksaveasfilename = lambda **_options: src.upper()
+        try:
+            app.path = src
+            app._on_run()
+        finally:
+            filedialog.asksaveasfilename = real_ask
+        assert errors == [app.t("same_file")] and not app.busy
+        assert not same_file(src, os.path.join(folder, "new.mp4"))
+    finally:
+        clip_needs_disk, add_audio = real_disk, real_audio
+        messagebox.showerror = real_box
+        del app._load_sound
+        app._stop_play()
+        app._close_capture()
+    for name in os.listdir(folder):
+        os.remove(os.path.join(folder, name))
+    os.rmdir(folder)
+    print("save test: ok")
 
 
 def main() -> None:
@@ -1584,6 +1736,7 @@ def main() -> None:
         assert app.canvas.itemcget(app.update_text, "state") == "hidden"
         assert is_newer("2.2", "2.1") and is_newer("1.10", "1.9") and not is_newer("2.0", "2.0")
         assert not is_newer("v2.1", "2.2")
+        _save_self_test(app)
         app.root.destroy()
         _sound_self_test()
         print("temporal app: ok")
