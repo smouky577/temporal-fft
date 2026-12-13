@@ -18,8 +18,6 @@
 
 Кадрите се пазят временно във файл на телефона: около 0,8 GB за 30 секунди при 30 кадъра в секунда. Ако мястото не стига, приложението взима толкова секунди, колкото се събират. Долу пише колко секунди реално са влезли. Когато още няма резултат, на черния екран пише кратко обяснение на режимите.
 
-Долу вдясно на черния екран има малък QR код с пълно обяснение на бутоните, режимите и плъзгачите. Цъкни го и той става голям. Цъкни още веднъж и се записва като снимка в `Pictures/Temporal FFT`, за да го прочетеш с друг телефон. Ако в GitHub има по-нова версия, долу вляво се показва стрелка нагоре с номера ѝ. Цъкни я и се отваря страницата за сваляне.
-
 ## Windows
 
 Най-лесно: свали **Temporal-FFT-2.2.exe** от [Release 2.2](https://github.com/smouky577/temporal-fft/releases/tag/v2.2) и го пусни с двоен клик. Не трябва Python и нищо не се инсталира, а звукът също работи. Файлът е около 115 MB и тръгва за няколко секунди, защото първо се разархивира. Ако Windows покаже „Windows protected your PC“, натисни „More info“ → „Run anyway“.
@@ -67,7 +65,12 @@ C:\Python314\python.exe temporal_app.py
 
 Звук: при Бързи, Бавни и Лента звукът се копира от оригинала, защото кадрите и скоростта остават същите. На Windows за това трябва ffmpeg (от `imageio-ffmpeg`, от PATH или `ffmpeg.exe` до програмата). Спектърът е без звук, защото там кадрите са честоти, а не моменти от времето. Прегледът пуска звука и на телефона, и на Windows.
 
-Докато няма отворен клип, долу вдясно има малък QR код с пълно обяснение на бутоните, режимите и плъзгачите (на езика от знаменцето). Цъкни го и става голям, за да го снимаш с телефона. Ако в GitHub има по-нова версия, долу вляво се показва стрелка нагоре с номера ѝ. Цъкни я и се отваря страницата за сваляне.
+## Помощ и нова версия
+
+Важи и за телефона, и за Windows, докато екранът е празен:
+
+- **QR код с помощ**, долу вдясно: пълно обяснение на бутоните, режимите и плъзгачите, на езика от знаменцето. Цъкни го и става голям, за да го снимаш с друг телефон. На телефона с още едно цъкване се записва като снимка в `Pictures/Temporal FFT`.
+- **Стрелка нагоре**, долу вляво: показва се само ако в GitHub има по-нова версия, с номера ѝ. Цъкни я и се отваря страницата за сваляне.
 
 ---
 
@@ -90,8 +93,6 @@ The phone scales the clip to 480 px and processes its start as one piece, withou
 - **Band**: 5 cycles of the lower limit, at least 10 and at most 30 seconds. Example: 0.5 Hz → 10 sec, 0.2 Hz → 25 sec, below 0.17 Hz → 30 sec.
 
 The frames are kept in a temporary file on the phone: about 0.8 GB for 30 seconds at 30 frames per second. If there is not enough room, the app takes as many seconds as fit. The line at the bottom shows how many seconds actually went in. Before there is a result, the black screen shows a short explanation of the modes.
-
-At the bottom right of the black screen there is a small QR code with a full guide to the buttons, modes and sliders. Tap it and it gets big. Tap it again and it is saved as a picture in `Pictures/Temporal FFT`, so you can read it with another phone. If GitHub has a newer version, an up arrow with its number shows at the bottom left. Tap it to open the download page.
 
 ## Windows
 
@@ -140,4 +141,9 @@ On Windows the **Size** button shows the width and the duration in seconds. The 
 
 Sound: in Fast, Slow, and Band the sound is copied from the original, because the frames and the speed stay the same. On Windows this needs ffmpeg (from `imageio-ffmpeg`, from PATH, or `ffmpeg.exe` next to the program). Spectrum has no sound, because its frames are frequencies, not moments in time. The preview plays the sound on both the phone and Windows.
 
-While no clip is open, a small QR code at the bottom right holds a full guide to the buttons, modes and sliders (in the language of the flag). Click it to make it big and scan it with your phone. If GitHub has a newer version, an up arrow with its number shows at the bottom left. Click it to open the download page.
+## Help and new version
+
+The same on the phone and on Windows, while the screen is empty:
+
+- **Help QR code**, bottom right: a full guide to the buttons, modes and sliders, in the language of the flag. Tap or click it to make it big and scan it with another phone. On the phone, one more tap saves it as a picture in `Pictures/Temporal FFT`.
+- **Up arrow**, bottom left: shows only when GitHub has a newer version, with its number. Tap or click it to open the download page.
